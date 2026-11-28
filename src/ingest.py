@@ -9,6 +9,7 @@ import re
 
 from src import store
 from src.config import api_keys, load_config
+from src.release import MARKER
 from src.glm_client import chat_json_ex
 from src.jsonio import load_json, save_json
 
@@ -144,6 +145,7 @@ def ingest(briefing_md_path, pid_hint_date: str = "", label: str = "") -> tuple[
         briefing = _rule_parse(raw)
         mode = "rule_fallback"
     briefing = _normalize_tiers(briefing)
+    briefing["do_not_publish"] = MARKER in raw
     if label:
         briefing["show_label"] = label      # 栏目名覆盖（卡面/简介跟随，不写死巴尔干）
 

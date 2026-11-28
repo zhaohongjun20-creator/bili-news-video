@@ -20,7 +20,7 @@ DEFAULTS = {
     "review": {"min_target_s": 60, "max_target_s": 200},
     "qc": {"min_mean_volume_db": -45.0, "max_volume_db": -0.5,
            "duration_tolerance_s": 8.0},
-    "publish": {"category": 17, "tags": [], "disclaimer": ""},
+    "publish": {"tid": 228, "tags": [], "disclaimer": ""},
     "stills": {"enable": True, "max_per_episode": 3},
 }
 

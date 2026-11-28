@@ -33,7 +33,7 @@ briefing.md ──ingest──▶ briefing.json ──scriptgen──▶ script.
 
 ```bash
 python cli.py doctor                          # 体检
-python cli.py ingest briefings/grok-1109.md   # 粘贴 Grok 简报原文（建 ep-NNN）
+python cli.py ingest briefings/sample-示例简报-演示数据.md   # 演示简报（勿直接发布）
 python cli.py ingest-script drafts/稿.md      # 人工稿通道：已成稿逐字稿直接进产线
 python cli.py make ep-001                     # 全链到 QC（断点续跑）
 python cli.py redo ep-001 voice               # 某阶段起重跑
@@ -51,7 +51,9 @@ python cli.py login                           # B站扫码登录/续期（cookie
 
 投稿走 `bili-autopost-sau/sau_bridge.py` 的 biliup（自制·AI辅助，分区 tid 228
 知识·时事，config.yaml 可改）。**演示数据做的片子永远不要 publish**——卡面
-没有水印，发出去就是虚构时政新闻；简报带「勿直接发布」标记的直接跳过。
+没有水印，发出去就是虚构时政新闻。简报原文带「勿直接发布」时，`approve`、
+`publish-prepare` 和 `publish` 会拒绝。正式简报换成自己的 markdown，同样用
+`ingest` 建期。
 
 联调/无网：`python cli.py make ep-001 --offline`（强制模板降级，配音仍需联网走 edge）。
 

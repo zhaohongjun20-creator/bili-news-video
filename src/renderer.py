@@ -15,7 +15,7 @@
 """
 from pathlib import Path
 
-from src import ffmpeg, scriptgen, store, timeline
+from src import ffmpeg, fonts, scriptgen, store, timeline
 from src.config import load_config
 from src.jsonio import save_json
 from src.shotlist import ShotList
@@ -28,7 +28,7 @@ PlayResY: {h}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, BorderStyle
-Style: News,Microsoft YaHei,{size},&H00F8F8F8,&H00101010,&H00000000,1,3,1,2,60,60,{mv},1
+Style: News,{font},{size},&H00F8F8F8,&H00101010,&H00000000,1,3,1,2,60,60,{mv},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -76,6 +76,7 @@ def build_ass(pid: str, tl: dict, voice: dict | None = None) -> Path:
     ass = store.project_dir(pid) / "output" / "subs.ass"
     ass.parent.mkdir(exist_ok=True)
     ass.write_text(ASS_HEADER.format(w=tl["width"], h=tl["height"],
+                                     font=fonts.family_name(fonts.cjk_path(False)),
                                      size=ASS_SIZE,
                                      mv=int(tl["height"] * ASS_MARGIN_RATIO))
                    + "\n".join(lines) + "\n", encoding="utf-8")
@@ -259,10 +260,11 @@ def render(pid: str) -> dict:
                    "loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
     ass = build_ass(pid, tl, voice)
     final = out_dir / "final.mp4"
+    # cwd=out_dir，字幕滤镜用相对路径，躲开 Windows 盘符冒号。
     cmd = [ffmpeg.ffmpeg_exe(), "-y", "-i", str(silent), *mix_in,
            "-filter_complex", ";".join(filters),
            "-map", "0:v", "-map", "[aout]",
-           "-vf", "subtitles=subs.ass",       # cwd=out_dir：躲开 C: 冒号被滤镜解析
+           "-vf", fonts.subtitles_vf(fonts.stage_fontsdir(out_dir)),
            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
            "-c:a", "aac", "-b:a", "192k", "-shortest", "final.mp4"]
     r = ffmpeg.run(cmd, timeout=1800, cwd=str(out_dir))

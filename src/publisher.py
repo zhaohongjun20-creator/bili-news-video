@@ -6,7 +6,7 @@
 """
 from pathlib import Path
 
-from src import store
+from src import release, store
 from src.config import load_config
 from src.jsonio import load_json, save_json
 
@@ -19,6 +19,8 @@ def publish_tags(show_label: str, cfg: dict) -> list:
 
 def prepare(pid: str) -> Path:
     """生成 upload_info.txt。draft 阶段即可预览物料；真正投稿闸门在 publish（须 ready）。"""
+    if blocked := release.reason(pid):
+        raise RuntimeError(blocked)
     cfg = load_config()
     pdir = store.project_dir(pid)
     script = load_json(pdir / "script.json") or {}
@@ -68,4 +70,6 @@ def prepare(pid: str) -> Path:
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     save_json({"upload_info": str(out), "prepared_at": store.now()},
               pdir / "output" / "publish.json")
+    from src import production_report
+    production_report.build(pid)
     return out

@@ -82,14 +82,8 @@ _FONTS: dict[int, ImageFont.FreeTypeFont] = {}
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     key = size * 2 + int(bool(bold))
     if key not in _FONTS:
-        candidates = [
-            r"C:\Windows\Fonts\msyhbd.ttc" if bold else r"C:\Windows\Fonts\msyh.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-            else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ]
-        chosen = next((path for path in candidates if Path(path).is_file()), "")
+        from src.fonts import draw_path
+        chosen = draw_path(bold)
         if chosen:
             _FONTS[key] = ImageFont.truetype(chosen, size)
         else:

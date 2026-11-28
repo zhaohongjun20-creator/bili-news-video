@@ -2,7 +2,7 @@
 """bili-news-video 命令行入口。
 
     python cli.py doctor                            # 环境体检
-    python cli.py sample                            # 生成示例简报（演示数据，标注清楚）
+    python cli.py sample                            # 指出示例简报（演示数据，勿直接发布）
     python cli.py ingest briefings/xxx.md [--date YYYY-MM-DD]
     python cli.py make ep-001 [--offline]           # 全链：script→…→qc
     python cli.py redo ep-001 voice                 # 某阶段起重跑（含下游）
@@ -43,14 +43,24 @@ def cmd_doctor(_a) -> None:
 
 def cmd_sample(_a) -> None:
     from pathlib import Path
-    src = Path(__file__).parent / "briefings" / "sample-示例简报-演示数据.md"
-    print(f"示例简报: {src}")
-    print("下一步: python cli.py ingest " + src.name)
+    root = Path(__file__).parent
+    src = root / "briefings" / "sample-示例简报-演示数据.md"
+    rel = src.relative_to(root).as_posix()
+    if not src.is_file():
+        _die(f"示例简报不在仓库里: {rel}")
+    print(f"示例简报: {rel}")
+    print("这是演示数据，文件头带「勿直接发布」。可以跑通产线，不能投稿。")
+    print(f"下一步: python cli.py ingest {rel}")
 
 
 def cmd_ingest(a) -> None:
-    pid, brief = ingest.ingest(a.file, a.date or "", a.label or "")
+    try:
+        pid, brief = ingest.ingest(a.file, a.date or "", a.label or "")
+    except FileNotFoundError:
+        _die(f"找不到简报文件: {a.file}")
     mode = brief.get("ingest_mode")
+    if brief.get("do_not_publish"):
+        print(f"{pid}: 简报带「勿直接发布」。可以做片，不能 approve / publish。")
     if brief.get("nothing_to_report"):
         print(f"{pid}: 简报为「今日无事」，本期可停（无事不硬凑）。mode={mode}")
         return
@@ -115,6 +125,9 @@ def cmd_show(a) -> None:
             else:
                 print(f"  QC: {'PASS' if d['ok'] else d['problems']}")
     print(f"  审片: {review.status(a.pid)}")
+    from src import release
+    if why := release.reason(a.pid):
+        print(f"  投稿: 跳过（{why}）")
 
 
 def cmd_approve(a) -> None:
@@ -159,12 +172,18 @@ def cmd_map_confirm(a) -> None:
 
 
 def cmd_publish_prepare(a) -> None:
+    from src import release
+    if why := release.reason(a.pid):
+        _die(why)
     st = review.status(a.pid)
     if st not in ("ready", "draft"):
         _die(f"审片状态为 {st}（已退稿/已发布），先 reset 或另开一期")
     if st != "ready":
         print("提示：尚未 approve，物料仅供预览；publish 仍要求先放行")
-    p = publisher.prepare(a.pid)
+    try:
+        p = publisher.prepare(a.pid)
+    except RuntimeError as e:
+        _die(str(e))
     print(f"上传物料: {p}")
     print(f"看片放行后: python cli.py approve {a.pid} && python cli.py publish {a.pid}")
 
