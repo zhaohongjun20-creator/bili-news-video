@@ -141,5 +141,7 @@ def qc(pid: str) -> dict:
               "duration": spec["duration"], "mean_volume_db": mv,
               "problems": problems, "ok": not problems}
     save_json(report, store.project_dir(pid) / "output" / "qc_report.json")
-    store.mark_stage(pid, "qc", "PASS" if report["ok"] else f"{len(problems)} 项问题")
+    # 未过关不能记成 done。否则下一次 make 会跳过 QC，把失败片当成全链完成。
+    if report["ok"]:
+        store.mark_stage(pid, "qc", "PASS")
     return report

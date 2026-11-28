@@ -6,7 +6,7 @@ make 尾部与 publish-prepare 时各生成一次：production_report.json + .md
 """
 from pathlib import Path
 
-from src import store
+from src import release, store
 from src.jsonio import load_json, save_json
 
 
@@ -71,7 +71,11 @@ def build(pid: str) -> dict:
     blk = [p for p in qc.get("problems", []) if p.startswith(("黑屏", "冻结", "异常静音"))]
     add("黑屏/冻结/静音", "FAIL" if blk else "PASS",
         "；".join(blk) if blk else "blackdetect/freezedetect/silencedetect 无命中")
-    # 7) 投稿状态（信息项：不作为放行阻断——未投稿本来就是常态）
+    # 7) 演示数据。卡面没有水印，带标记的简报不能进投稿。
+    blocked = release.reason(pid)
+    if blocked:
+        add("勿直接发布", "BLOCK", blocked)
+    # 8) 投稿状态（信息项：不作为放行阻断——未投稿本来就是常态）
     if pres.get("bvid"):
         add("投稿状态", "PUBLISHED", pres.get("url", ""))
     elif intent:

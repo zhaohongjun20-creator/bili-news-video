@@ -3,7 +3,7 @@
 import shutil
 import sys
 
-from src import narrator
+from src import fonts, narrator
 from src.config import api_keys, load_config
 from src.ffmpeg import ffmpeg_exe, ffprobe_exe
 
@@ -31,16 +31,17 @@ def doctor(_cfg: dict | None = None) -> list[tuple[str, str, str]]:
                      "缺失：probe 降级为 ffmpeg -i stderr 解析"
                      "（时长/分辨率/帧率，QC 精度略降但可用）"))
 
-    from pathlib import Path
-    for f in ("msyh.ttc", "msyhbd.ttc"):
-        p = Path(r"C:\Windows\Fonts") / f
-        rows.append(("ok" if p.exists() else "hard", f"字体 {f}",
-                     "存在" if p.exists() else "缺失：卡面中文会乱码"))
+    cjk = fonts.cjk_path(False)
+    if cjk:
+        rows.append(("ok", "中文字体", cjk))
+    else:
+        rows.append(("hard", "中文字体",
+                     "缺失：卡面和字幕需要微软雅黑、文泉驿、Noto Sans CJK"
+                     "或 Droid Fallback。DejaVu 不能写中文"))
 
-    try:
-        import edge_tts  # noqa: F401
+    if _edge_tts_ok():
         rows.append(("ok", "edge-tts", "可导入（默认配音后端，需联网）"))
-    except ImportError:
+    else:
         rows.append(("hard", "edge-tts", "未安装：pip install edge-tts"))
 
     if narrator.cosy_ready():
@@ -59,6 +60,14 @@ def doctor(_cfg: dict | None = None) -> list[tuple[str, str, str]]:
         rows.append(("soft", "PEXELS_API_KEY",
                      "未配置：静帧只走 Wikimedia Commons，Pexels 空镜跳过"))
 
-    import edge_tts  # noqa
-    rows.append(("ok", "edge 音色", cfg["voice"]["edge_voice"]))
+    if _edge_tts_ok():
+        rows.append(("ok", "edge 音色", cfg["voice"]["edge_voice"]))
     return rows
+
+
+def _edge_tts_ok() -> bool:
+    try:
+        import edge_tts  # noqa: F401
+        return True
+    except ImportError:
+        return False

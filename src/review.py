@@ -6,7 +6,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from src import store
+from src import release, store
 from src.jsonio import load_json, save_json
 
 
@@ -70,6 +70,8 @@ def gate(pid: str) -> list[str]:
                     problems.append(
                         f"{k} 人工确认后未重新渲染成片——先 make 再发布（确认结果"
                         "必须实际进入画面）")
+    if blocked := release.reason(pid):
+        problems.append(blocked)
     return problems
 
 
