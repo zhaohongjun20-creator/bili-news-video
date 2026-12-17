@@ -184,7 +184,8 @@ def _match_score(seg: dict[str, Any], asset: dict[str, Any]) -> int:
 
 
 def _pick_asset(seg: dict[str, Any], assets: list[dict[str, Any]],
-                usage: dict[str, int], avoid_paths: set[str] | None = None) -> dict[str, Any]:
+                usage: dict[str, int], avoid_paths: set[str] | None = None,
+                prefer_path: str | None = None) -> dict[str, Any]:
     """在兼顾语义贴合与画面轮换的前提下，为段落挑选最佳素材。"""
     avoid = {p for p in (avoid_paths or set()) if p}
     candidates = assets
@@ -193,9 +194,12 @@ def _pick_asset(seg: dict[str, Any], assets: list[dict[str, Any]],
         if non_repeat:
             candidates = non_repeat
 
-    def _rank(a: dict[str, Any]) -> tuple[int, int, int]:
-        # 使用次数越少越优先（避免反复用同一张）；同使用次数时匹配分高者优先
-        return (usage.get(a["path"], 0), -_match_score(seg, a), 0 if a["media_type"] == "video" else 1)
+    def _rank(a: dict[str, Any]) -> tuple[int, int, int, int]:
+        # 隔着尚未分配的画面段时，先跟后面的锁定素材对齐，再看使用次数。
+        # 使用次数越少越优先；同使用次数时匹配分高者优先。
+        prefer_bias = -1 if prefer_path and a["path"] == prefer_path else 0
+        return (prefer_bias, usage.get(a["path"], 0), -_match_score(seg, a),
+                0 if a["media_type"] == "video" else 1)
 
     chosen = min(candidates, key=_rank)
     usage[chosen["path"]] = usage.get(chosen["path"], 0) + 1
@@ -206,10 +210,28 @@ def _seg_id(seg: dict[str, Any], idx: int) -> str:
     return seg.get("id") or f"seg{idx:02d}"
 
 
+def _takes_media_now(seg: dict[str, Any], allow_hook_media: bool) -> bool:
+    """这一轮会铺上照片或视频的段。延后的数据卡和收尾卡不算。"""
+    kind = seg.get("kind") or "item"
+    card = seg.get("card") or {}
+    if isinstance(seg.get("visual"), dict) and seg["visual"].get("path"):
+        return True
+    if kind == "outro" or card.get("force_card") or card.get("prefer_data_card"):
+        return False
+    if kind == "hook" and not allow_hook_media:
+        return False
+    return True
+
+
 def _adjacent_assigned_paths(segments: list[dict[str, Any]],
                              assignments: dict[str, dict[str, Any]],
-                             idx: int) -> set[str]:
-    """时间轴上前后最近的已分配段所用素材。补配数据卡时用来避开真正的邻居。"""
+                             idx: int,
+                             allow_hook_media: bool = True) -> set[str]:
+    """前后真正相邻的已分配素材。
+
+    中间如果还有本轮会铺画面、但还没分配的段，就停在那里，不去排除更远的锁定素材。
+    否则两张素材时，夹在中间的那段会没有可选项，退回后和邻居重复。
+    """
     banned: set[str] = set()
     for step in (-1, 1):
         j = idx + step
@@ -218,8 +240,27 @@ def _adjacent_assigned_paths(segments: list[dict[str, Any]],
             if asset:
                 banned.add(asset["path"])
                 break
+            if _takes_media_now(segments[j], allow_hook_media):
+                break
             j += step
     return banned
+
+
+def _later_lock(segments: list[dict[str, Any]],
+                assignments: dict[str, dict[str, Any]],
+                idx: int,
+                allow_hook_media: bool) -> tuple[int, str] | None:
+    """右侧下一个已锁定素材，以及中间隔着几段本轮画面。跳数为偶数时应使用同一张。"""
+    hops = 0
+    j = idx + 1
+    while j < len(segments):
+        asset = assignments.get(_seg_id(segments[j], j))
+        if asset or _takes_media_now(segments[j], allow_hook_media):
+            hops += 1
+            if asset:
+                return hops, asset["path"]
+        j += 1
+    return None
 
 
 def plan_visual_segments(
@@ -298,10 +339,17 @@ def plan_visual_segments(
         if not pool:
             continue
 
-        # 只避开时间轴上前后最近的已分配段。再把更早的 last_path 加进去时，
-        # 两张素材会都被排除，回退逻辑又选回紧邻的那张。
-        avoid = _adjacent_assigned_paths(segments, assignments, idx)
-        chosen = _pick_asset(seg, pool, usage, avoid)
+        # 只避开真正相邻的已分配段。更远的锁定素材按间隔奇偶决定跟不跟，
+        # 避免两张素材时把中间那段的两个选项都排除掉。
+        avoid = _adjacent_assigned_paths(
+            segments, assignments, idx, allow_hook_media)
+        hint = _later_lock(segments, assignments, idx, allow_hook_media)
+        prefer = None
+        if hint and hint[0] % 2 == 0:
+            prefer = hint[1]
+        elif hint and hint[0] % 2 == 1:
+            avoid.add(hint[1])
+        chosen = _pick_asset(seg, pool, usage, avoid, prefer_path=prefer)
         assignments[sid] = chosen
         last_path = chosen["path"]
 
@@ -320,7 +368,8 @@ def plan_visual_segments(
             if _current_ratio() >= target_media_ratio:
                 break
             sid = _seg_id(seg, idx)
-            avoid = _adjacent_assigned_paths(segments, assignments, idx)
+            avoid = _adjacent_assigned_paths(
+                segments, assignments, idx, allow_hook_media)
             if not avoid and last_path:
                 avoid = {last_path}
             chosen = _pick_asset(seg, pool, usage, avoid)
