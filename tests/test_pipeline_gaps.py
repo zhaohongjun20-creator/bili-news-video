@@ -92,6 +92,15 @@ def test_failed_qc_is_not_marked_done(tmp_path, monkeypatch):
     (pdir / "output" / "subs.ass").write_text(
         "Dialogue: 0,0:00:01.00,0:00:02.00,News,,0,0,0,,测试\n",
         encoding="utf-8")
+    final = pdir / "output" / "final.mp4"
+    made = ffmpeg.run([
+        ffmpeg.ffmpeg_exe(), "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=0.4",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
+        "-c:a", "aac", "-shortest", "-movflags", "+faststart", str(final),
+    ], timeout=60)
+    assert made.returncode == 0, (made.stderr or "")[-300:]
     monkeypatch.setattr(ffmpeg, "probe_video", lambda path: {
         "duration": 100.0, "width": 1280, "height": 720, "fps": 30.0})
     monkeypatch.setattr(ffmpeg, "mean_volume_db", lambda path: -20.0)

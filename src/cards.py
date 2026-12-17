@@ -19,9 +19,9 @@ import math
 import re
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from src import scriptgen, store
+from src import scriptgen, store, visuals
 from src.config import load_config
 from src.jsonio import load_json, save_json
 
@@ -1042,28 +1042,266 @@ class NumberCard:
         d.text((int(x0 + max(0, (x1 - x0 - tw) / 2)), y), text, font=font, fill=fill)
 
 
+SUBTITLE_SAFE_Y = 840        # 字幕带安全上限：照片/建筑覆层的新闻要点绝不超过此 Y 坐标
+
+
+def _ellipsize(draw: ImageDraw.ImageDraw, text: str,
+               font: ImageFont.FreeTypeFont, max_w: int) -> str:
+    """超宽文字收成带省略号的一行，角标不再画出画布左侧。"""
+    if max_w <= 0 or not text:
+        return ""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    ell = "…"
+    if draw.textlength(ell, font=font) > max_w:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ell, font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell
+
+
+def _cover_fit(photo: Image.Image, target_w: int = W,
+               target_h: int = H) -> Image.Image:
+    """等比居中裁切铺满画布（Cover fit），避免人物或建筑被拉伸变形。"""
+    oriented = ImageOps.exif_transpose(photo) or photo
+    src = oriented.convert("RGB")
+    sw, sh = src.size
+    if sw <= 0 or sh <= 0:
+        return Image.new("RGB", (target_w, target_h), BG)
+    scale = max(target_w / sw, target_h / sh)
+    nw = max(target_w, int(round(sw * scale)))
+    nh = max(target_h, int(round(sh * scale)))
+    resized = src.resize((nw, nh), Image.Resampling.LANCZOS)
+    x0 = (nw - target_w) // 2
+    y0 = (nh - target_h) // 2
+    return resized.crop((x0, y0, x0 + target_w, y0 + target_h))
+
+
+def _make_media_hud_layer(seg: dict, meta: dict, asset: dict) -> tuple[Image.Image, int]:
+    """构建 1920x1080 RGBA 透明覆层（供照片卡合成和视频段 overlay 共用）。
+
+    返回 (rgba_overlay, text_bottom_y)：
+    - 顶部微暗渐变 + 红色台标条 + 栏目名；
+    - 右上角：资料/非现场免责角标（is_file_footage 时必显）+ 出处/许可小字；
+    - 左中上部：半透明紧凑新闻条（标题 + 最多 2 条短要点，严守 y <= SUBTITLE_SAFE_Y）；
+    - 底部：平滑暗渐变托底（为 ASS 字幕提供清晰对比度，不放任何卡片正文）。
+    """
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    # 1) 顶/底轻量渐变遮罩（中间 70% 视野完全留给照片/建筑视频主体）
+    top_h = 150
+    for y in range(top_h):
+        a = int(175 * (1.0 - y / top_h))
+        d.line([(0, y), (W, y)], fill=(8, 16, 26, a))
+    bot_h = 240
+    for i in range(bot_h):
+        y = H - bot_h + i
+        a = int(205 * (i / bot_h))
+        d.line([(0, y), (W, y)], fill=(8, 16, 26, a))
+
+    # 2) 顶部红条 + 栏目名
+    d.rectangle([0, 0, W, 10], fill=(*ACCENT, 255))
+    label = meta.get("show_label") or load_config()["show"]["name"]
+    d.text((54, 34), label, font=_font(38, True), fill=(240, 244, 248, 235))
+
+    # 3) 右上角：免责角标 + 图源出处（资料画面/当地建筑必标）
+    # 角标最宽不超过左上新闻条右缘，避免长出处横穿标题。
+    badge_max_inner = 640
+    right_y = 32
+    disclaimer = (asset.get("disclaimer") or "").strip()
+    if disclaimer:
+        fd = _font(28, True)
+        disclaimer = _ellipsize(d, disclaimer, fd, badge_max_inner)
+        tw = d.textlength(disclaimer, font=fd)
+        bw, bh = int(tw) + 34, 46
+        bx = W - 54 - bw
+        d.rounded_rectangle([bx, right_y, bx + bw, right_y + bh], 8,
+                            fill=(18, 28, 42, 215), outline=(*GOLD, 230), width=2)
+        d.text((bx + 17, right_y + 7), disclaimer, font=fd, fill=(*GOLD, 255))
+        right_y += bh + 10
+
+    attrib = visuals.format_attribution(asset)
+    if attrib:
+        fa = _font(22, False)
+        attrib = _ellipsize(d, attrib, fa, badge_max_inner)
+        tw = d.textlength(attrib, font=fa)
+        bw, bh = int(tw) + 26, 36
+        bx = W - 54 - bw
+        d.rounded_rectangle([bx, right_y, bx + bw, right_y + bh], 6,
+                            fill=(12, 20, 32, 185))
+        d.text((bx + 13, right_y + 6), attrib, font=fa, fill=(215, 224, 236, 240))
+        right_y += bh + 8
+
+    # 4) 左上侧紧凑新闻要点条（尽量不遮挡主体，且严格位于字幕安全线之上）
+    card = seg.get("card") or {}
+    headline = (card.get("headline") or "").strip()
+    if not headline and seg.get("kind") == "hook":
+        headline = (meta.get("hook_line") or meta.get("title") or "").strip()
+    sub = (card.get("sub") or "").strip()
+    bullets = [ln.strip() for ln in (card.get("lines") or []) if str(ln).strip()][:2]
+
+    text_bottom_y = right_y
+    if headline:
+        box_x = 54
+        box_y = 112
+        box_max_w = 780
+        fh = _fit(d, headline, 44, box_max_w - 48, bold=True)
+        h_lines = _wrap(headline, fh, d, box_max_w - 48, max_lines=2)
+
+        fs = _font(26, False)
+        s_lines = _wrap(sub, fs, d, box_max_w - 48, max_lines=2) if sub else []
+
+        fb = _font(26, False)
+        b_lines: list[str] = []
+        for b in bullets:
+            b_lines.extend(_wrap("· " + b, fb, d, box_max_w - 48, max_lines=1))
+
+        # 预算面板高度，避免遮挡字幕安全带
+        inner_h = 20 + len(h_lines) * int(fh.size * 1.28)
+        if s_lines:
+            inner_h += 10 + len(s_lines) * int(fs.size * 1.35)
+        if b_lines:
+            inner_h += 10 + len(b_lines) * int(fb.size * 1.38)
+        inner_h += 18
+        # 如果内容过高则截断要点，确保面板底边绝不超过 SUBTITLE_SAFE_Y - 120
+        if box_y + inner_h > SUBTITLE_SAFE_Y - 120:
+            b_lines = []
+            inner_h = 20 + len(h_lines) * int(fh.size * 1.28) + (
+                (10 + len(s_lines) * int(fs.size * 1.35)) if s_lines else 0) + 18
+
+        d.rounded_rectangle([box_x, box_y, box_x + box_max_w, box_y + inner_h], 14,
+                            fill=(13, 24, 38, 195), outline=(255, 255, 255, 42), width=1)
+        d.rectangle([box_x, box_y + 14, box_x + 8, box_y + inner_h - 14],
+                    fill=(*ACCENT, 255))
+
+        cy = box_y + 18
+        for ln in h_lines:
+            d.text((box_x + 26, cy), ln, font=fh, fill=(*INK, 255))
+            cy += int(fh.size * 1.28)
+        if s_lines:
+            cy += 8
+            for ln in s_lines:
+                d.text((box_x + 26, cy), ln, font=fs, fill=(203, 213, 225, 245))
+                cy += int(fs.size * 1.35)
+        if b_lines:
+            cy += 8
+            for ln in b_lines:
+                d.text((box_x + 26, cy), ln, font=fb, fill=(224, 231, 255, 245))
+                cy += int(fb.size * 1.38)
+        text_bottom_y = max(text_bottom_y, box_y + inner_h)
+
+    return layer, text_bottom_y
+
+
+def render_photo_card(seg: dict, meta: dict, asset: dict, out_png: Path) -> int:
+    """将照片素材渲染为 1920x1080 实拍新闻画面卡，返回 HUD 文字面板底边 Y 像素。"""
+    with Image.open(asset["path"]) as raw_img:
+        bg = _cover_fit(raw_img, W, H).convert("RGBA")
+    hud, bottom_y = _make_media_hud_layer(seg, meta, asset)
+    composed = Image.alpha_composite(bg, hud).convert("RGB")
+    composed.save(out_png)
+    return bottom_y
+
+
+def render_video_overlay(seg: dict, meta: dict, asset: dict,
+                         out_overlay_png: Path,
+                         out_preview_png: Path | None = None) -> int:
+    """为当地建筑/现场视频生成透明 RGBA 覆层 PNG，返回 HUD 文字面板底边 Y 像素。"""
+    hud, bottom_y = _make_media_hud_layer(seg, meta, asset)
+    hud.save(out_overlay_png)
+    if out_preview_png is not None:
+        preview = Image.alpha_composite(
+            Image.new("RGBA", (W, H), (*BG, 255)), hud).convert("RGB")
+        preview.save(out_preview_png)
+    return bottom_y
+
+
 _DRAWERS = {"hook": _draw_hook, "headline": _draw_headline, "quote": _draw_quote,
             "map": _draw_map, "china": _draw_china, "mainline": _draw_mainline,
             "outro": _draw_outro}
 
 
+def _visual_entry(seg: dict, asset: dict, png: Path, hud_bottom_y: int,
+                  vcfg: dict, overlay_png: Path | None = None) -> dict:
+    """照片或建筑视频段写入 cards.json 的字段。"""
+    is_video = asset.get("media_type") == "video"
+    entry = {
+        "id": seg["id"],
+        "png": str(png),
+        "media_type": "video" if is_video else "photo",
+        "media_path": asset["path"],
+        "visual_kind": asset.get("kind", "stock_video" if is_video else "local_building"),
+        "is_file_footage": bool(asset.get("is_file_footage", is_video)),
+        "disclaimer": asset.get("disclaimer", ""),
+        "source": asset.get("source", ""),
+        "license": asset.get("license", ""),
+        "hud_bottom_y": hud_bottom_y,
+    }
+    if is_video:
+        entry["overlay_png"] = str(overlay_png) if overlay_png else ""
+        entry["mute"] = bool(asset.get("mute", vcfg.get("mute_stock_video", True)))
+    return entry
+
+
 def render_cards(pid: str) -> list[dict]:
-    """全稿出卡。返回 [{id, png}]。同段重跑直接覆盖（卡是纯函数）。"""
+    """全稿出卡。返回 [{id, png}]。同段重跑直接覆盖（卡是纯函数）。
+
+    项目里有事件照片或当地建筑照片/视频时，主体段铺这些画面。
+    没有素材时仍走原来的文字卡、地图卡和空镜。
+    """
     script = scriptgen.load_script(pid)
-    cards_dir = store.project_dir(pid) / "cards"
+    pdir = store.project_dir(pid)
+    cards_dir = pdir / "cards"
     cards_dir.mkdir(exist_ok=True)
+    vcfg = (load_config().get("visuals") or {})
     first_item = next((s for s in script["segments"] if s.get("kind") == "item"), None)
     hook_place = None
     if first_item:
         hook_place = resolve_place(first_item.get("card", {}).get("headline", ""),
                                    first_item.get("narration", ""))
     meta = dict(script["meta"], pid=pid, hook_place=hook_place,
+                title=script.get("title", ""),
                 hook_line=(first_item.get("card", {}).get("headline", "")
                            if first_item else ""))
+    assets = visuals.load_visual_assets(pdir)
+    has_manual_visual = any(
+        isinstance(s.get("visual"), dict) and s["visual"].get("path")
+        for s in script["segments"])
+    if assets or has_manual_visual:
+        plan = visuals.plan_visual_segments(
+            script["segments"],
+            assets,
+            target_media_ratio=float(vcfg.get(
+                "target_media_ratio", visuals.DEFAULT_TARGET_MEDIA_RATIO)),
+            allow_hook_media=bool(vcfg.get("allow_hook_media", True)),
+            base_dir=pdir,
+        )
+    else:
+        plan = {"assignments": {}, "asset_count": 0}
+    assignments = plan.get("assignments") or {}
     from src.stills import Stills
     stills = Stills.load(pid)
     out = []
     for seg in script["segments"]:
+        asset = assignments.get(seg["id"])
+        if asset and asset.get("media_type") in ("image", "video"):
+            png = cards_dir / f"{seg['id']}.png"
+            if asset["media_type"] == "image":
+                hud_bottom_y = render_photo_card(seg, meta, asset, png)
+                out.append(_visual_entry(seg, asset, png, hud_bottom_y, vcfg))
+            else:
+                overlay_png = cards_dir / f"{seg['id']}_overlay.png"
+                hud_bottom_y = render_video_overlay(
+                    seg, meta, asset, overlay_png, out_preview_png=png)
+                out.append(_visual_entry(
+                    seg, asset, png, hud_bottom_y, vcfg, overlay_png=overlay_png))
+            continue
         record = stills.get(seg["id"])
         phases = seg.get("card", {}).get("phases") or [None]
         if record and phases == [None]:
@@ -1095,23 +1333,41 @@ def render_cards(pid: str) -> list[dict]:
             entry_png = entry_png or png
             if ph:
                 spans.append({"png": str(png), "length": ph["length"]})
-        entry = {"id": seg["id"], "png": str(entry_png)}
+        entry = {"id": seg["id"], "png": str(entry_png), "media_type": "card"}
         if spans:
             entry["spans"] = spans
         if isinstance(ret, tuple) and len(ret) == 2:
             entry["focus"] = ret              # 动态地图焦点比例 → 渲染推向该点
         out.append(entry)
-    save_json({"cards": out}, store.project_dir(pid) / "cards.json")
-    _update_map_confirm(pid, script)
+    save_json({"cards": out,
+               "assets_available": int(plan.get("asset_count") or 0)},
+              pdir / "cards.json")
+    replaced = {sid for sid, asset in assignments.items()
+                if asset.get("media_type") in ("image", "video")}
+    _update_map_confirm(pid, script, replaced)
     return out
 
 
-def _update_map_confirm(pid: str, script: dict) -> None:
+def _update_map_confirm(pid: str, script: dict,
+                        replaced_ids: set[str] | None = None) -> None:
     """地图人工确认档案：多候选命中 → PENDING（发布闸门拦截，cli map-confirm
-    确认）；唯一命中 → AUTO；人工确认过且地点未变 → 保留 CONFIRMED。"""
+    确认）；唯一命中 → AUTO；人工确认过且地点未变 → 保留 CONFIRMED。
+
+    已经改用照片或建筑视频的段不再写 PENDING。画面上没有这张地图，
+    旧的待确认记录改成 UNUSED，避免挡住发布。
+    """
     mc_path = store.project_dir(pid) / "map_confirm.json"
     mc = load_json(mc_path) or {}
+    replaced = replaced_ids or set()
     for seg in script["segments"]:
+        if seg.get("id") in replaced:
+            prev = mc.get(seg["id"])
+            if prev and prev.get("status") in ("PENDING", "AUTO", "CONFIRMED"):
+                if prev.get("status") == "CONFIRMED":
+                    prev["prior_status"] = "CONFIRMED"
+                prev["status"] = "UNUSED"
+                prev["unused_reason"] = "本段画面已改用照片或建筑视频"
+            continue
         if seg.get("card", {}).get("type") != "map":
             continue
         headline = seg["card"].get("headline", "")
@@ -1121,6 +1377,10 @@ def _update_map_confirm(pid: str, script: dict) -> None:
         if not place:
             continue                            # 大字卡：无定位
         prev = mc.get(seg["id"])
+        if (prev and prev.get("status") == "UNUSED"
+                and prev.get("prior_status") == "CONFIRMED"):
+            prev["status"] = "CONFIRMED"
+            prev.pop("unused_reason", None)
         if prev and prev.get("status") == "CONFIRMED":
             # 人工确认优先：自动结果与确认不一致时也绝不覆盖
             chosen = str(prev.get("chosen") or prev.get("place") or "")

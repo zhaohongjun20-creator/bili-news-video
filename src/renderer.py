@@ -15,7 +15,7 @@
 """
 from pathlib import Path
 
-from src import ffmpeg, fonts, scriptgen, store, timeline
+from src import ffmpeg, fonts, scriptgen, store, timeline, visuals
 from src.config import load_config
 from src.jsonio import save_json
 from src.shotlist import ShotList
@@ -85,34 +85,90 @@ def build_ass(pid: str, tl: dict, voice: dict | None = None) -> Path:
 
 def _render_clip(png: str, length: float, out: Path, fps: int,
                  kind: str = "item", focus: tuple | None = None) -> Path:
-    """单段动效（见模块 docstring）。kind: hook/map-item/headline/outro。"""
+    """单段动效（见模块 docstring）。kind: hook/map/photo/headline/outro。"""
     frames = max(2, int(length * fps))
     if kind == "hook":
         # 台标起幅：1 秒内 1.05→1.00 定机位
         z = f"max(1.001,1.05-0.05*min(on/{max(1, int(fps))},1))"
         x, y = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+        vf = f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s=1920x1080:fps={fps}"
+    elif kind == "photo":
+        # 实拍/当地建筑照片：2x 超采样后按秒恒速微推（上限 1.06），防静止与取整抖动
+        max_zoom = min(1.06, 1.0 + 0.008 * max(1.0, length))
+        z = f"min({max_zoom:.4f},1+{(max_zoom - 1.0):.5f}*on/{frames})"
+        x, y = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+        vf = (f"scale=3840:2160:flags=lanczos,"
+              f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s=1920x1080:fps={fps}")
     elif kind == "map" and focus:
         # 推向焦点标记（fx/fy 为焦点在卡面的比例坐标）
         z = f"1+0.05*on/{frames}"
         x = f"(iw-iw/zoom)*{focus[0]:.4f}"
         y = f"(ih-ih/zoom)*{focus[1]:.4f}"
+        vf = f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s=1920x1080:fps={fps}"
     elif kind == "outro":
         z, x, y = "1.001", "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+        vf = (f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s=1920x1080:fps={fps},"
+              f"fade=t=out:st={max(0.0, length - 0.4):.2f}:d=0.4")
     else:
         # 标题/正文卡：1.08 定 zoom，0.6s 短促滑入后停住
         in_f = max(1, int(fps * 0.6))
         z = "1.08"
         x = f"(iw-iw/zoom)*(0.36+0.14*min(on/{in_f},1))"
         y = "(ih-ih/zoom)/2"
-    vf = (f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s=1920x1080:fps={fps}")
-    if kind == "outro":
-        vf += f",fade=t=out:st={max(0.0, length - 0.4):.2f}:d=0.4"
-    r = ffmpeg.run([ffmpeg.ffmpeg_exe(), "-y", "-loop", "1", "-i", png,
-                    "-t", f"{length:.3f}", "-vf", vf, "-r", str(fps),
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-                    "-an", out], timeout=600)
+        vf = f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s=1920x1080:fps={fps}"
+    # 照片段先写临时文件，校验 moov 后再落盘。其余卡片段保持原来的直接写出，
+    # 避免改掉已有渲染命令的输出路径。
+    atomic = kind == "photo"
+    dest = out.with_name(f".{out.stem}.tmp.mp4") if atomic else out
+    if atomic:
+        dest.unlink(missing_ok=True)
+    cmd = [ffmpeg.ffmpeg_exe(), "-y", "-loop", "1", "-i", png,
+           "-t", f"{length:.3f}", "-vf", vf, "-r", str(fps),
+           "-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+    if atomic:
+        cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    cmd += ["-an", dest]
+    r = ffmpeg.run(cmd, timeout=600)
     if r.returncode != 0:
+        if atomic:
+            dest.unlink(missing_ok=True)
         raise RuntimeError(f"clip 渲染失败 {png}: {r.stderr[-300:]}")
+    if atomic:
+        ffmpeg.atomic_finalize_mp4(dest, out)
+    return out
+
+
+def _render_video_clip(video_path: str, overlay_png: str | None, length: float,
+                       out: Path, fps: int, mute: bool = True) -> Path:
+    """将现场/当地建筑视频素材渲染为标准 1920x1080 片段（默认静音 + 叠加新闻覆层）。"""
+    tmp_out = out.with_name(f".{out.stem}.tmp.mp4")
+    tmp_out.unlink(missing_ok=True)
+
+    cmd = [ffmpeg.ffmpeg_exe(), "-y", "-stream_loop", "-1", "-i", str(video_path)]
+    if overlay_png and Path(overlay_png).exists():
+        cmd += ["-loop", "1", "-i", str(overlay_png),
+                "-filter_complex",
+                (f"[0:v]scale=1920:1080:force_original_aspect_ratio=increase,"
+                 f"crop=1920:1080,fps={fps},format=rgba[bg];"
+                 f"[bg][1:v]overlay=0:0:shortest=0,format=yuv420p[v]"),
+                "-map", "[v]"]
+    else:
+        cmd += ["-vf",
+                (f"scale=1920:1080:force_original_aspect_ratio=increase,"
+                 f"crop=1920:1080,fps={fps},format=yuv420p")]
+
+    cmd += ["-t", f"{length:.3f}", "-r", str(fps),
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "fast",
+            "-crf", "20", "-movflags", "+faststart"]
+    if mute:
+        cmd.append("-an")
+    cmd.append(tmp_out)
+
+    r = ffmpeg.run(cmd, timeout=600)
+    if r.returncode != 0:
+        tmp_out.unlink(missing_ok=True)
+        raise RuntimeError(f"视频素材 clip 渲染失败 {video_path}: {r.stderr[-300:]}")
+    ffmpeg.atomic_finalize_mp4(tmp_out, out)
     return out
 
 
@@ -189,12 +245,32 @@ def render(pid: str) -> dict:
     by_id = {c["id"]: c for c in card_entries}
 
     def _card_clips(seg, length, stem):
+        entry = by_id.get(seg["id"]) or {}
+        mtype = entry.get("media_type") or "card"
+        spans = ClipPlan.spans(entry, length)
+        if mtype in ("photo", "video") and not spans:
+            cp = clips_dir / f"{stem}.mp4"
+            deps = [Path(p) for p in (
+                entry.get("png"), entry.get("media_path"), entry.get("overlay_png"))
+                    if p]
+            newest = max((p.stat().st_mtime for p in deps if p.exists()), default=0.0)
+            stale = cp.exists() and newest > cp.stat().st_mtime
+            if not cp.exists() or stale:
+                if cp.exists():
+                    cp.unlink()
+                if mtype == "video" and entry.get("media_path"):
+                    _render_video_clip(
+                        entry["media_path"], entry.get("overlay_png"), length, cp,
+                        tl["fps"], mute=bool(entry.get("mute", True)))
+                else:
+                    _render_clip(entry["png"], length, cp, tl["fps"], kind="photo")
+            clip_paths.append(cp)
+            return
         kind = "hook" if seg["kind"] == "hook" else \
             "outro" if seg["kind"] == "outro" else "item"
         focus = focuses.get(seg["id"])
         if kind == "item":
             kind = "map" if focus else "headline"
-        spans = ClipPlan.spans(by_id.get(seg["id"]), length)
         if not spans:
             cp = clips_dir / f"{stem}.mp4"
             png = cards[seg["id"]]
@@ -266,7 +342,9 @@ def render(pid: str) -> dict:
            "-map", "0:v", "-map", "[aout]",
            "-vf", fonts.subtitles_vf(fonts.stage_fontsdir(out_dir)),
            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-           "-c:a", "aac", "-b:a", "192k", "-shortest", "final.mp4"]
+           "-c:a", "aac", "-b:a", "192k",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+           "-shortest", "final.mp4"]
     r = ffmpeg.run(cmd, timeout=1800, cwd=str(out_dir))
     if r.returncode != 0:
         raise RuntimeError(f"成片合成失败: {r.stderr[-400:]}")
@@ -276,13 +354,26 @@ def render(pid: str) -> dict:
     cover = cards_mod.make_cover(pid)
     silent.unlink(missing_ok=True)
 
-    info = ffmpeg.probe_video(final)
+    if final.is_file() and final.stat().st_size > 0:
+        check = ffmpeg.verify_mp4_playable(final)
+        if not check["ok"]:
+            final.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"成片 MP4 封装完整性校验失败，已删除不可播放文件: {check['error']}")
+        info = check["spec"]
+    else:
+        # 单测会把编码器输出改写到别处，这里仍走原来的规格探测。
+        info = ffmpeg.probe_video(final)
+    coverage = visuals.measure_media_coverage(
+        tl["segments"], card_entries, live_cuts=tl.get("live_cuts") or [])
     save_json({"final": str(final), "cover": str(cover),
                "duration": info["duration"], "width": info["width"],
-               "height": info["height"], "fps": info["fps"]},
+               "height": info["height"], "fps": info["fps"],
+               "media_coverage": coverage},
               out_dir / "render.json")
     store.mark_stage(pid, "render", f"{info['duration']:.1f}s @{info['height']}p")
-    return {"final": str(final), "duration": info["duration"]}
+    return {"final": str(final), "duration": info["duration"],
+            "media_coverage": coverage}
 
 
 def _load_cards(pid: str) -> list[dict]:
