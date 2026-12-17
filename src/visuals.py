@@ -210,12 +210,10 @@ def _seg_id(seg: dict[str, Any], idx: int) -> str:
     return seg.get("id") or f"seg{idx:02d}"
 
 
-def _takes_media_now(seg: dict[str, Any], allow_hook_media: bool) -> bool:
-    """这一轮会铺上照片或视频的段。延后的数据卡和收尾卡不算。"""
+def _auto_media_segment(seg: dict[str, Any], allow_hook_media: bool) -> bool:
+    """没有手动素材时，这一轮也会铺画面的段。数据卡先留着，收尾卡保持卡片。"""
     kind = seg.get("kind") or "item"
     card = seg.get("card") or {}
-    if isinstance(seg.get("visual"), dict) and seg["visual"].get("path"):
-        return True
     if kind == "outro" or card.get("force_card") or card.get("prefer_data_card"):
         return False
     if kind == "hook" and not allow_hook_media:
@@ -226,21 +224,22 @@ def _takes_media_now(seg: dict[str, Any], allow_hook_media: bool) -> bool:
 def _adjacent_assigned_paths(segments: list[dict[str, Any]],
                              assignments: dict[str, dict[str, Any]],
                              idx: int,
-                             allow_hook_media: bool = True) -> set[str]:
+                             media_ids: set[str]) -> set[str]:
     """前后真正相邻的已分配素材。
 
-    中间如果还有本轮会铺画面、但还没分配的段，就停在那里，不去排除更远的锁定素材。
+    中间如果还有会铺画面、但还没分配的段，就停在那里，不去排除更远的锁定素材。
     否则两张素材时，夹在中间的那段会没有可选项，退回后和邻居重复。
     """
     banned: set[str] = set()
     for step in (-1, 1):
         j = idx + step
         while 0 <= j < len(segments):
-            asset = assignments.get(_seg_id(segments[j], j))
+            sid = _seg_id(segments[j], j)
+            asset = assignments.get(sid)
             if asset:
                 banned.add(asset["path"])
                 break
-            if _takes_media_now(segments[j], allow_hook_media):
+            if sid in media_ids:
                 break
             j += step
     return banned
@@ -249,18 +248,41 @@ def _adjacent_assigned_paths(segments: list[dict[str, Any]],
 def _later_lock(segments: list[dict[str, Any]],
                 assignments: dict[str, dict[str, Any]],
                 idx: int,
-                allow_hook_media: bool) -> tuple[int, str] | None:
-    """右侧下一个已锁定素材，以及中间隔着几段本轮画面。跳数为偶数时应使用同一张。"""
+                media_ids: set[str]) -> tuple[int, str] | None:
+    """右侧下一个已锁定素材，以及中间隔着几段会铺的画面。跳数为偶数时应使用同一张。"""
     hops = 0
     j = idx + 1
     while j < len(segments):
-        asset = assignments.get(_seg_id(segments[j], j))
-        if asset or _takes_media_now(segments[j], allow_hook_media):
+        sid = _seg_id(segments[j], j)
+        asset = assignments.get(sid)
+        if asset or sid in media_ids:
             hops += 1
             if asset:
                 return hops, asset["path"]
         j += 1
     return None
+
+
+def _deferred_needed(segments: list[dict[str, Any]],
+                     media_ids: set[str],
+                     total_w: float,
+                     target_media_ratio: float) -> list[tuple[int, dict[str, Any]]]:
+    """占比不够时，按时长从长到短挑出会补上画面的数据卡。"""
+    deferred = [(idx, seg) for idx, seg in enumerate(segments)
+                if (seg.get("card") or {}).get("prefer_data_card")
+                and _seg_id(seg, idx) not in media_ids
+                and (seg.get("kind") or "item") != "outro"
+                and not (seg.get("card") or {}).get("force_card")]
+    covered = sum(_segment_weight(segments[idx])
+                  for idx, _seg in enumerate(segments)
+                  if _seg_id(segments[idx], idx) in media_ids)
+    chosen: list[tuple[int, dict[str, Any]]] = []
+    for idx, seg in sorted(deferred, key=lambda it: _segment_weight(it[1]), reverse=True):
+        if total_w <= 0 or covered / total_w >= target_media_ratio:
+            break
+        chosen.append((idx, seg))
+        covered += _segment_weight(seg)
+    return chosen
 
 
 def plan_visual_segments(
@@ -305,8 +327,6 @@ def plan_visual_segments(
 
     assignments: dict[str, dict[str, Any]] = {}
     usage: dict[str, int] = {}
-    last_path: str | None = None
-    deferred_data_segs: list[tuple[int, dict[str, Any]]] = []
 
     # 先锁入手动素材，后面的自动段才能避开「下一段已经指定」的那张。
     for idx, seg in enumerate(segments):
@@ -322,6 +342,17 @@ def plan_visual_segments(
         assignments[sid] = norm
         usage[norm["path"]] = usage.get(norm["path"], 0) + 1
 
+    media_ids = {sid for sid in assignments}
+    for idx, seg in enumerate(segments):
+        sid = _seg_id(seg, idx)
+        if sid not in media_ids and _auto_media_segment(seg, allow_hook_media):
+            media_ids.add(sid)
+    # 会补上的数据卡也算进间隔，避免先按「中间没有画面」对齐，补上后又和邻居重复。
+    deferred_data_segs = _deferred_needed(
+        segments, media_ids, total_w, target_media_ratio)
+    for idx, _seg in deferred_data_segs:
+        media_ids.add(_seg_id(segments[idx], idx))
+
     for idx, seg in enumerate(segments):
         sid = _seg_id(seg, idx)
         if sid in assignments:
@@ -334,16 +365,14 @@ def plan_visual_segments(
         if kind == "hook" and not allow_hook_media:
             continue
         if card.get("prefer_data_card"):
-            deferred_data_segs.append((idx, seg))
             continue
         if not pool:
             continue
 
         # 只避开真正相邻的已分配段。更远的锁定素材按间隔奇偶决定跟不跟，
         # 避免两张素材时把中间那段的两个选项都排除掉。
-        avoid = _adjacent_assigned_paths(
-            segments, assignments, idx, allow_hook_media)
-        hint = _later_lock(segments, assignments, idx, allow_hook_media)
+        avoid = _adjacent_assigned_paths(segments, assignments, idx, media_ids)
+        hint = _later_lock(segments, assignments, idx, media_ids)
         prefer = None
         if hint and hint[0] % 2 == 0:
             prefer = hint[1]
@@ -351,7 +380,6 @@ def plan_visual_segments(
             avoid.add(hint[1])
         chosen = _pick_asset(seg, pool, usage, avoid, prefer_path=prefer)
         assignments[sid] = chosen
-        last_path = chosen["path"]
 
     def _current_ratio() -> float:
         mw = sum(
@@ -361,20 +389,21 @@ def plan_visual_segments(
         )
         return mw / total_w
 
-    # 若保留过多数据卡导致占比低于目标，优先把最长的数据卡段也铺上当地建筑/照片
-    if _current_ratio() < target_media_ratio and deferred_data_segs and pool:
-        for idx, seg in sorted(deferred_data_segs, key=lambda it: _segment_weight(it[1]),
-                               reverse=True):
-            if _current_ratio() >= target_media_ratio:
-                break
+    # 事先算进间隔的数据卡，按时间轴从左到右补上，和自动段用同一套相邻规则。
+    if pool:
+        for idx, seg in sorted(deferred_data_segs, key=lambda it: it[0]):
             sid = _seg_id(seg, idx)
-            avoid = _adjacent_assigned_paths(
-                segments, assignments, idx, allow_hook_media)
-            if not avoid and last_path:
-                avoid = {last_path}
-            chosen = _pick_asset(seg, pool, usage, avoid)
+            if sid in assignments:
+                continue
+            avoid = _adjacent_assigned_paths(segments, assignments, idx, media_ids)
+            hint = _later_lock(segments, assignments, idx, media_ids)
+            prefer = None
+            if hint and hint[0] % 2 == 0:
+                prefer = hint[1]
+            elif hint and hint[0] % 2 == 1:
+                avoid.add(hint[1])
+            chosen = _pick_asset(seg, pool, usage, avoid, prefer_path=prefer)
             assignments[sid] = chosen
-            last_path = chosen["path"]
 
     return {
         "assignments": assignments,

@@ -631,3 +631,55 @@ def test_two_assets_alternate_up_to_a_later_manual_lock(tmp_path):
              for s in segments if s["id"] in plan["assignments"]]
     for left, right in zip(order, order[1:]):
         assert left != right
+
+
+def test_deferred_card_keeps_two_asset_alternation(tmp_path):
+    a = _make_sample_photo(tmp_path / "a.jpg", (40, 80, 120), "a")
+    b = _make_sample_photo(tmp_path / "b.jpg", (120, 80, 40), "b")
+    assets = [
+        {"path": str(a.resolve()), "media_type": "image", "kind": "local_building", "tags": []},
+        {"path": str(b.resolve()), "media_type": "image", "kind": "local_building", "tags": []},
+    ]
+    segments = [
+        {"id": "s0", "kind": "item", "length": 10.0, "narration": "甲段。", "card": {"headline": "甲"}},
+        {"id": "s1", "kind": "item", "length": 40.0, "narration": "数据段。",
+         "card": {"headline": "数据", "prefer_data_card": True}},
+        {"id": "s2", "kind": "item", "length": 10.0, "narration": "丙段。",
+         "visual": {"path": a.name, "media_type": "image", "kind": "local_building",
+                    "source": "馆方", "disclaimer": "资料画面"},
+         "card": {"headline": "丙"}},
+        {"id": "s3", "kind": "outro", "length": 10.0, "narration": "收尾。", "card": {}},
+    ]
+    plan = visuals.plan_visual_segments(
+        segments, assets, base_dir=tmp_path, target_media_ratio=0.65)
+    locked = str(a.resolve())
+    other = str(b.resolve())
+    assert plan["assignments"]["s2"]["path"] == locked
+    assert "s1" in plan["assignments"]
+    assert plan["assignments"]["s0"]["path"] == locked
+    assert plan["assignments"]["s1"]["path"] == other
+
+
+def test_missing_manual_path_is_not_counted_as_media(tmp_path):
+    a = _make_sample_photo(tmp_path / "a.jpg", (40, 80, 120), "a")
+    b = _make_sample_photo(tmp_path / "b.jpg", (120, 80, 40), "b")
+    assets = [
+        {"path": str(a.resolve()), "media_type": "image", "kind": "local_building", "tags": []},
+        {"path": str(b.resolve()), "media_type": "image", "kind": "local_building", "tags": []},
+    ]
+    segments = [
+        {"id": "s0", "kind": "item", "length": 20.0, "narration": "甲段。", "card": {"headline": "甲"}},
+        {"id": "s1", "kind": "item", "length": 8.0, "narration": "数据卡。",
+         "visual": {"path": "missing.jpg", "media_type": "image"},
+         "card": {"headline": "数据", "force_card": True}},
+        {"id": "s2", "kind": "item", "length": 20.0, "narration": "丙段。",
+         "visual": {"path": a.name, "media_type": "image", "kind": "local_building",
+                    "source": "馆方", "disclaimer": "资料画面"},
+         "card": {"headline": "丙"}},
+        {"id": "s3", "kind": "outro", "length": 8.0, "narration": "收尾。", "card": {}},
+    ]
+    plan = visuals.plan_visual_segments(
+        segments, assets, base_dir=tmp_path, target_media_ratio=0.65)
+    assert "s1" not in plan["assignments"]
+    assert plan["assignments"]["s2"]["path"] == str(a.resolve())
+    assert plan["assignments"]["s0"]["path"] != plan["assignments"]["s2"]["path"]
