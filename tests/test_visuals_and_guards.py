@@ -683,3 +683,23 @@ def test_missing_manual_path_is_not_counted_as_media(tmp_path):
     assert "s1" not in plan["assignments"]
     assert plan["assignments"]["s2"]["path"] == str(a.resolve())
     assert plan["assignments"]["s0"]["path"] != plan["assignments"]["s2"]["path"]
+
+
+def test_hook_stays_a_card_when_hook_media_is_off(tmp_path):
+    a = _make_sample_photo(tmp_path / "a.jpg", (40, 80, 120), "a")
+    assets = [{
+        "path": str(a.resolve()), "media_type": "image",
+        "kind": "local_building", "tags": [],
+    }]
+    segments = [
+        {"id": "s0", "kind": "hook", "length": 40.0, "narration": "片头。",
+         "card": {"headline": "片头", "prefer_data_card": True}},
+        {"id": "s1", "kind": "item", "length": 10.0, "narration": "正文。",
+         "card": {"headline": "正文"}},
+        {"id": "s2", "kind": "outro", "length": 10.0, "narration": "收尾。", "card": {}},
+    ]
+    plan = visuals.plan_visual_segments(
+        segments, assets, base_dir=tmp_path, target_media_ratio=0.65,
+        allow_hook_media=False)
+    assert "s0" not in plan["assignments"]
+    assert plan["assignments"]["s1"]["path"] == str(a.resolve())

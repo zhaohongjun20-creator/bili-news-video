@@ -266,12 +266,17 @@ def _later_lock(segments: list[dict[str, Any]],
 def _deferred_needed(segments: list[dict[str, Any]],
                      media_ids: set[str],
                      total_w: float,
-                     target_media_ratio: float) -> list[tuple[int, dict[str, Any]]]:
-    """占比不够时，按时长从长到短挑出会补上画面的数据卡。"""
+                     target_media_ratio: float,
+                     allow_hook_media: bool = True) -> list[tuple[int, dict[str, Any]]]:
+    """占比不够时，按时长从长到短挑出会补上画面的数据卡。
+
+    片头在 allow_hook_media 关闭时保持卡片，不因为占比不够被补上照片。
+    """
     deferred = [(idx, seg) for idx, seg in enumerate(segments)
                 if (seg.get("card") or {}).get("prefer_data_card")
                 and _seg_id(seg, idx) not in media_ids
                 and (seg.get("kind") or "item") != "outro"
+                and not ((seg.get("kind") or "item") == "hook" and not allow_hook_media)
                 and not (seg.get("card") or {}).get("force_card")]
     covered = sum(_segment_weight(segments[idx])
                   for idx, _seg in enumerate(segments)
@@ -349,7 +354,7 @@ def plan_visual_segments(
             media_ids.add(sid)
     # 会补上的数据卡也算进间隔，避免先按「中间没有画面」对齐，补上后又和邻居重复。
     deferred_data_segs = _deferred_needed(
-        segments, media_ids, total_w, target_media_ratio)
+        segments, media_ids, total_w, target_media_ratio, allow_hook_media)
     for idx, _seg in deferred_data_segs:
         media_ids.add(_seg_id(segments[idx], idx))
 
@@ -392,6 +397,8 @@ def plan_visual_segments(
     # 事先算进间隔的数据卡，按时间轴从左到右补上，和自动段用同一套相邻规则。
     if pool:
         for idx, seg in sorted(deferred_data_segs, key=lambda it: it[0]):
+            if (seg.get("kind") or "item") == "hook" and not allow_hook_media:
+                continue
             sid = _seg_id(seg, idx)
             if sid in assignments:
                 continue
