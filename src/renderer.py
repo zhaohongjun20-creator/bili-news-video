@@ -364,7 +364,8 @@ def render(pid: str) -> dict:
     else:
         # 单测会把编码器输出改写到别处，这里仍走原来的规格探测。
         info = ffmpeg.probe_video(final)
-    coverage = visuals.measure_media_coverage(tl["segments"], card_entries)
+    coverage = visuals.measure_media_coverage(
+        tl["segments"], card_entries, live_cuts=tl.get("live_cuts") or [])
     save_json({"final": str(final), "cover": str(cover),
                "duration": info["duration"], "width": info["width"],
                "height": info["height"], "fps": info["fps"],

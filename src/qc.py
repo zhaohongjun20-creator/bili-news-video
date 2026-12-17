@@ -84,10 +84,12 @@ def check_mp4_integrity(final) -> list[str]:
 
 def check_visual_coverage(tl_segments: list[dict], card_entries: list[dict],
                           assets_available: int = 0,
-                          min_ratio: float = visuals.DEFAULT_MIN_QC_MEDIA_RATIO
+                          min_ratio: float = visuals.DEFAULT_MIN_QC_MEDIA_RATIO,
+                          live_cuts: list[dict] | None = None
                           ) -> tuple[list[str], dict]:
     """核对实拍照片/当地建筑画面占比，防止「给了照片但成片里几乎看不到」。"""
-    cov = visuals.measure_media_coverage(tl_segments, card_entries)
+    cov = visuals.measure_media_coverage(
+        tl_segments, card_entries, live_cuts=live_cuts)
     problems: list[str] = []
     has_media_expectation = assets_available > 0 or cov["media_segments"] > 0
     if has_media_expectation and cov["total_s"] > 0 and cov["media_ratio"] < min_ratio:
@@ -162,6 +164,7 @@ def qc(pid: str) -> dict:
     cov_probs, coverage = check_visual_coverage(
         tl_doc.get("segments", []), card_entries,
         assets_available=assets_available, min_ratio=min_ratio,
+        live_cuts=tl_doc.get("live_cuts") or [],
     )
     problems += cov_probs
     problems += check_visual_attribution(card_entries)

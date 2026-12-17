@@ -376,3 +376,141 @@ def test_end_to_end_visual_pipeline_produces_playable_mp4_and_passes_qc(tmp_path
     assert qc_res["ok"] is True, qc_res["problems"]
     assert qc_res["media_coverage"]["media_ratio"] >= 0.70
     assert ffmpeg.verify_mp4_playable(render_res["final"])["ok"] is True
+
+
+def test_deferred_data_card_does_not_repeat_a_timeline_neighbor():
+    assets = [
+        {"path": "/tmp/a.jpg", "media_type": "image", "kind": "local_building", "tags": []},
+        {"path": "/tmp/b.jpg", "media_type": "image", "kind": "local_building", "tags": []},
+        {"path": "/tmp/c.jpg", "media_type": "image", "kind": "local_building", "tags": []},
+    ]
+    segments = [
+        {"id": "s0", "kind": "item", "length": 10.0, "narration": "甲", "card": {}},
+        {"id": "s1", "kind": "item", "length": 40.0, "narration": "乙",
+         "card": {"prefer_data_card": True}},
+        {"id": "s2", "kind": "item", "length": 10.0, "narration": "丙",
+         "card": {"force_card": True}},
+        {"id": "s3", "kind": "item", "length": 10.0, "narration": "丁", "card": {}},
+        {"id": "s4", "kind": "item", "length": 10.0, "narration": "戊", "card": {}},
+        {"id": "s5", "kind": "outro", "length": 10.0, "narration": "收", "card": {}},
+    ]
+    plan = visuals.plan_visual_segments(segments, assets, target_media_ratio=0.65)
+    assert "s1" in plan["assignments"]
+    order = [plan["assignments"][s["id"]]["path"]
+             for s in segments if s["id"] in plan["assignments"]]
+    for left, right in zip(order, order[1:]):
+        assert left != right
+
+
+def test_manual_visual_resolves_against_the_project_directory(tmp_path):
+    vdir = tmp_path / "visuals"
+    vdir.mkdir()
+    photo = _make_sample_photo(vdir / "a.jpg", (30, 60, 90), "hall")
+    segments = [{
+        "id": "seg00", "kind": "item", "length": 12.0, "narration": "现场。",
+        "visual": {"path": "visuals/a.jpg", "source": "馆方", "disclaimer": "资料画面",
+                   "kind": "local_building"},
+        "card": {"headline": "议场"},
+    }]
+    plan = visuals.plan_visual_segments(segments, [], base_dir=tmp_path)
+    assert plan["assignments"]["seg00"]["path"] == str(photo.resolve())
+
+    bare = tmp_path / "front.jpg"
+    _make_sample_photo(bare, (90, 60, 30), "front")
+    segments[0]["visual"] = {"path": "front.jpg", "source": "馆方", "disclaimer": "资料画面"}
+    plan = visuals.plan_visual_segments(segments, [], base_dir=tmp_path)
+    assert plan["assignments"]["seg00"]["path"] == str(bare.resolve())
+
+
+def test_long_disclaimer_stays_on_the_right(tmp_path):
+    photo = _make_sample_photo(tmp_path / "building.jpg", (20, 40, 70), "hall")
+    asset = {
+        "path": str(photo), "media_type": "image", "kind": "local_building",
+        "source": "一个非常长的来源名称" * 12,
+        "license": "一个非常长的许可说明" * 12,
+        "disclaimer": "资料画面 · 非表决现场" * 16,
+        "is_file_footage": True,
+    }
+    seg = {"id": "seg01", "kind": "item",
+           "card": {"headline": "标题", "sub": "副题", "lines": ["要点"]}}
+    layer, _bottom = cards._make_media_hud_layer(seg, {"show_label": "国际快讯"}, asset)
+    xs = [x for y in range(30, 90) for x in range(800, 1920)
+          if layer.getpixel((x, y))[3] > 180]
+    assert xs, "长免责角标没有画出来"
+    assert min(xs) > 1000, f"角标伸进了左侧标题区: x={min(xs)}"
+
+
+def test_photo_card_applies_exif_orientation(tmp_path):
+    src = Image.new("RGB", (400, 300), (20, 40, 80))
+    px = src.load()
+    for x in range(40):
+        for y in range(300):
+            px[x, y] = (255, 0, 0)
+    exif = Image.Exif()
+    exif[0x0112] = 2  # 水平翻转
+    path = tmp_path / "flipped.jpg"
+    src.save(path, exif=exif)
+    asset = {
+        "path": str(path), "media_type": "image", "kind": "local_building",
+        "source": "相机", "license": "自有", "disclaimer": "资料画面",
+        "is_file_footage": True,
+    }
+    out = tmp_path / "card.png"
+    cards.render_photo_card(
+        {"id": "seg01", "kind": "item", "card": {"headline": "标题"}},
+        {"show_label": "国际快讯"}, asset, out)
+    im = Image.open(out)
+    row = [im.getpixel((x, 540))[0] for x in range(1920)]
+    assert not any(v > 200 for v in row[:200])
+    assert any(v > 200 for v in row[1600:])
+
+
+def test_live_cut_time_is_not_counted_as_the_card_underneath():
+    tl = [{"id": "seg00", "start": 0.0, "length": 100.0}]
+    card_entries = [{"id": "seg00", "media_type": "card"}]
+    cuts = [{"start": 0.0, "end": 70.0}]
+    probs, cov = qc.check_visual_coverage(
+        tl, card_entries, assets_available=4, min_ratio=0.55, live_cuts=cuts)
+    assert cov["video_s"] == pytest.approx(70.0)
+    assert cov["card_only_s"] == pytest.approx(30.0)
+    assert cov["media_ratio"] == pytest.approx(0.7)
+    assert probs == []
+
+    photo_cards = [{"id": "seg00", "media_type": "photo", "is_file_footage": True,
+                    "disclaimer": "资料画面", "source": "馆方"}]
+    _probs, split = qc.check_visual_coverage(
+        tl, photo_cards, assets_available=1, live_cuts=cuts)
+    assert split["photo_s"] == pytest.approx(30.0)
+    assert split["video_s"] == pytest.approx(70.0)
+
+    # 只有分镜实拍、没有照片素材时，不额外套用 55% 照片占比门槛
+    quiet, _cov = qc.check_visual_coverage(
+        tl, card_entries, assets_available=0, live_cuts=cuts)
+    assert quiet == []
+
+
+def test_replaced_map_does_not_stay_pending(tmp_path, monkeypatch):
+    from src import jsonio, store
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    pid = "ep-map-photo"
+    pdir = tmp_path / "projects" / pid
+    vdir = pdir / "visuals"
+    vdir.mkdir(parents=True)
+    _make_sample_photo(vdir / "hall.jpg", (70, 90, 110), "hall")
+    jsonio.save_json({
+        "seg01": {"place": "伊朗", "status": "PENDING", "alternatives": ["巴林"]},
+    }, pdir / "map_confirm.json")
+    jsonio.save_json({
+        "title": "雷达",
+        "meta": {"date": "2026-12-17", "show_label": "国际快讯"},
+        "segments": [{
+            "id": "seg01", "kind": "item", "narration": "伊朗称摧毁巴林雷达。",
+            "card": {"type": "map", "headline": "伊朗称摧毁巴林雷达"},
+            "visual": {"path": "visuals/hall.jpg", "source": "馆方",
+                       "disclaimer": "资料画面", "kind": "local_building"},
+        }],
+    }, pdir / "script.json")
+    rendered = cards.render_cards(pid)
+    assert rendered[0]["media_type"] == "photo"
+    mc = jsonio.load_json(pdir / "map_confirm.json")
+    assert mc["seg01"]["status"] == "UNUSED"

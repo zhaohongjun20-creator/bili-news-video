@@ -19,7 +19,7 @@ import math
 import re
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from src import scriptgen, store, visuals
 from src.config import load_config
@@ -1045,10 +1045,31 @@ class NumberCard:
 SUBTITLE_SAFE_Y = 840        # 字幕带安全上限：照片/建筑覆层的新闻要点绝不超过此 Y 坐标
 
 
+def _ellipsize(draw: ImageDraw.ImageDraw, text: str,
+               font: ImageFont.FreeTypeFont, max_w: int) -> str:
+    """超宽文字收成带省略号的一行，角标不再画出画布左侧。"""
+    if max_w <= 0 or not text:
+        return ""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    ell = "…"
+    if draw.textlength(ell, font=font) > max_w:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ell, font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell
+
+
 def _cover_fit(photo: Image.Image, target_w: int = W,
                target_h: int = H) -> Image.Image:
     """等比居中裁切铺满画布（Cover fit），避免人物或建筑被拉伸变形。"""
-    src = photo.convert("RGB")
+    oriented = ImageOps.exif_transpose(photo) or photo
+    src = oriented.convert("RGB")
     sw, sh = src.size
     if sw <= 0 or sh <= 0:
         return Image.new("RGB", (target_w, target_h), BG)
@@ -1090,10 +1111,13 @@ def _make_media_hud_layer(seg: dict, meta: dict, asset: dict) -> tuple[Image.Ima
     d.text((54, 34), label, font=_font(38, True), fill=(240, 244, 248, 235))
 
     # 3) 右上角：免责角标 + 图源出处（资料画面/当地建筑必标）
+    # 角标最宽不超过左上新闻条右缘，避免长出处横穿标题。
+    badge_max_inner = 640
     right_y = 32
     disclaimer = (asset.get("disclaimer") or "").strip()
     if disclaimer:
         fd = _font(28, True)
+        disclaimer = _ellipsize(d, disclaimer, fd, badge_max_inner)
         tw = d.textlength(disclaimer, font=fd)
         bw, bh = int(tw) + 34, 46
         bx = W - 54 - bw
@@ -1105,6 +1129,7 @@ def _make_media_hud_layer(seg: dict, meta: dict, asset: dict) -> tuple[Image.Ima
     attrib = visuals.format_attribution(asset)
     if attrib:
         fa = _font(22, False)
+        attrib = _ellipsize(d, attrib, fa, badge_max_inner)
         tw = d.textlength(attrib, font=fa)
         bw, bh = int(tw) + 26, 36
         bx = W - 54 - bw
@@ -1255,6 +1280,7 @@ def render_cards(pid: str) -> list[dict]:
             target_media_ratio=float(vcfg.get(
                 "target_media_ratio", visuals.DEFAULT_TARGET_MEDIA_RATIO)),
             allow_hook_media=bool(vcfg.get("allow_hook_media", True)),
+            base_dir=pdir,
         )
     else:
         plan = {"assignments": {}}
@@ -1315,16 +1341,30 @@ def render_cards(pid: str) -> list[dict]:
         out.append(entry)
     save_json({"cards": out, "assets_available": len(assets)},
               pdir / "cards.json")
-    _update_map_confirm(pid, script)
+    replaced = {sid for sid, asset in assignments.items()
+                if asset.get("media_type") in ("image", "video")}
+    _update_map_confirm(pid, script, replaced)
     return out
 
 
-def _update_map_confirm(pid: str, script: dict) -> None:
+def _update_map_confirm(pid: str, script: dict,
+                        replaced_ids: set[str] | None = None) -> None:
     """地图人工确认档案：多候选命中 → PENDING（发布闸门拦截，cli map-confirm
-    确认）；唯一命中 → AUTO；人工确认过且地点未变 → 保留 CONFIRMED。"""
+    确认）；唯一命中 → AUTO；人工确认过且地点未变 → 保留 CONFIRMED。
+
+    已经改用照片或建筑视频的段不再写 PENDING。画面上没有这张地图，
+    旧的待确认记录改成 UNUSED，避免挡住发布。
+    """
     mc_path = store.project_dir(pid) / "map_confirm.json"
     mc = load_json(mc_path) or {}
+    replaced = replaced_ids or set()
     for seg in script["segments"]:
+        if seg.get("id") in replaced:
+            prev = mc.get(seg["id"])
+            if prev and prev.get("status") in ("PENDING", "AUTO", "CONFIRMED"):
+                prev["status"] = "UNUSED"
+                prev["unused_reason"] = "本段画面已改用照片或建筑视频"
+            continue
         if seg.get("card", {}).get("type") != "map":
             continue
         headline = seg["card"].get("headline", "")

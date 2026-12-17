@@ -184,11 +184,12 @@ def _match_score(seg: dict[str, Any], asset: dict[str, Any]) -> int:
 
 
 def _pick_asset(seg: dict[str, Any], assets: list[dict[str, Any]],
-                usage: dict[str, int], last_path: str | None) -> dict[str, Any]:
+                usage: dict[str, int], avoid_paths: set[str] | None = None) -> dict[str, Any]:
     """在兼顾语义贴合与画面轮换的前提下，为段落挑选最佳素材。"""
+    avoid = {p for p in (avoid_paths or set()) if p}
     candidates = assets
-    if len(assets) > 1 and last_path:
-        non_repeat = [a for a in assets if a["path"] != last_path]
+    if len(assets) > 1 and avoid:
+        non_repeat = [a for a in assets if a["path"] not in avoid]
         if non_repeat:
             candidates = non_repeat
 
@@ -201,11 +202,32 @@ def _pick_asset(seg: dict[str, Any], assets: list[dict[str, Any]],
     return chosen
 
 
+def _seg_id(seg: dict[str, Any], idx: int) -> str:
+    return seg.get("id") or f"seg{idx:02d}"
+
+
+def _adjacent_assigned_paths(segments: list[dict[str, Any]],
+                             assignments: dict[str, dict[str, Any]],
+                             idx: int) -> set[str]:
+    """时间轴上前后最近的已分配段所用素材。补配数据卡时用来避开真正的邻居。"""
+    banned: set[str] = set()
+    for step in (-1, 1):
+        j = idx + step
+        while 0 <= j < len(segments):
+            asset = assignments.get(_seg_id(segments[j], j))
+            if asset:
+                banned.add(asset["path"])
+                break
+            j += step
+    return banned
+
+
 def plan_visual_segments(
     segments: list[dict[str, Any]],
     assets: list[dict[str, Any]],
     target_media_ratio: float = DEFAULT_TARGET_MEDIA_RATIO,
     allow_hook_media: bool = True,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """为整条片子的段落规划实拍照片/建筑视频分配方案。
 
@@ -218,7 +240,9 @@ def plan_visual_segments(
     - 其余 `item` / `mainline` / `china` 段默认铺照片/建筑视频，保证观众持续看到现场或当地画面。
     """
     total_w = sum(_segment_weight(s) for s in segments) or 1.0
-    if not assets:
+    has_manual = any(isinstance(s.get("visual"), dict) and s["visual"].get("path")
+                     for s in segments)
+    if not assets and not has_manual:
         return {
             "assignments": {},
             "media_segments": 0,
@@ -229,17 +253,20 @@ def plan_visual_segments(
     assignments: dict[str, dict[str, Any]] = {}
     usage: dict[str, int] = {}
     last_path: str | None = None
-    deferred_data_segs: list[dict[str, Any]] = []
+    deferred_data_segs: list[tuple[int, dict[str, Any]]] = []
+    manual_base = Path(base_dir) if base_dir is not None else None
 
     for idx, seg in enumerate(segments):
-        sid = seg.get("id") or f"seg{idx:02d}"
+        sid = _seg_id(seg, idx)
         kind = seg.get("kind") or "item"
         card = seg.get("card") or {}
 
-        # 显式手动指定素材
+        # 显式手动指定素材。相对路径相对项目目录，不相对路径自己的父目录。
         manual_vis = seg.get("visual")
         if isinstance(manual_vis, dict) and manual_vis.get("path"):
-            norm = _normalize_asset(manual_vis, Path(manual_vis["path"]).parent)
+            raw_path = str(manual_vis["path"])
+            base = manual_base if manual_base is not None else Path(raw_path).parent
+            norm = _normalize_asset(manual_vis, base)
             if norm:
                 assignments[sid] = norm
                 usage[norm["path"]] = usage.get(norm["path"], 0) + 1
@@ -251,10 +278,12 @@ def plan_visual_segments(
         if kind == "hook" and not allow_hook_media:
             continue
         if card.get("prefer_data_card"):
-            deferred_data_segs.append(seg)
+            deferred_data_segs.append((idx, seg))
+            continue
+        if not assets:
             continue
 
-        chosen = _pick_asset(seg, assets, usage, last_path)
+        chosen = _pick_asset(seg, assets, usage, {last_path} if last_path else set())
         assignments[sid] = chosen
         last_path = chosen["path"]
 
@@ -267,14 +296,16 @@ def plan_visual_segments(
         return mw / total_w
 
     # 若保留过多数据卡导致占比低于目标，优先把最长的数据卡段也铺上当地建筑/照片
-    if _current_ratio() < target_media_ratio and deferred_data_segs:
-        for seg in sorted(deferred_data_segs, key=_segment_weight, reverse=True):
+    if _current_ratio() < target_media_ratio and deferred_data_segs and assets:
+        for idx, seg in sorted(deferred_data_segs, key=lambda it: _segment_weight(it[1]),
+                               reverse=True):
             if _current_ratio() >= target_media_ratio:
                 break
-            sid = seg.get("id")
-            if not sid:
-                sid = f"seg{segments.index(seg):02d}"
-            chosen = _pick_asset(seg, assets, usage, last_path)
+            sid = _seg_id(seg, idx)
+            avoid = _adjacent_assigned_paths(segments, assignments, idx)
+            if not avoid and last_path:
+                avoid = {last_path}
+            chosen = _pick_asset(seg, assets, usage, avoid)
             assignments[sid] = chosen
             last_path = chosen["path"]
 
@@ -286,11 +317,31 @@ def plan_visual_segments(
     }
 
 
+def _live_overlap(seg: dict[str, Any], live_cuts: list[dict[str, Any]]) -> float:
+    """这段时间轴里被分镜实拍盖住的秒数。没有 start 时无法对齐，按 0。"""
+    if not live_cuts or "start" not in seg:
+        return 0.0
+    seg_s = float(seg.get("start") or 0.0)
+    length = float(seg.get("length") or 0.0)
+    seg_e = seg_s + length
+    covered = 0.0
+    for cut in live_cuts:
+        a = max(float(cut.get("start") or 0.0), seg_s)
+        b = min(float(cut.get("end") or 0.0), seg_e)
+        if b > a:
+            covered += b - a
+    return min(covered, length)
+
+
 def measure_media_coverage(
     tl_segments: list[dict[str, Any]],
     card_entries: list[dict[str, Any]],
+    live_cuts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """按实际时间轴时长统计成片中照片/实拍视频画面的真实秒数与占比。"""
+    """按实际时间轴时长统计成片中照片/实拍视频画面的真实秒数与占比。
+
+    分镜实拍盖住的那一段按实拍计，不再把整段都算成底下那张卡的类型。
+    """
     card_map = {c["id"]: c for c in card_entries}
     media_s = 0.0
     photo_s = 0.0
@@ -302,19 +353,25 @@ def measure_media_coverage(
     for seg in tl_segments:
         sid = seg["id"]
         length = float(seg.get("length") or 0.0)
+        live_s = _live_overlap(seg, live_cuts or [])
+        rest = max(0.0, length - live_s)
         entry = card_map.get(sid) or {}
         mtype = entry.get("media_type") or "card"
+        if live_s:
+            media_s += live_s
+            video_s += live_s
         if mtype == "photo":
-            media_s += length
-            photo_s += length
+            media_s += rest
+            photo_s += rest
             media_segments += 1
         elif mtype == "video":
-            media_s += length
-            video_s += length
+            media_s += rest
+            video_s += rest
             media_segments += 1
         else:
-            card_only_s += length
-        details.append({"id": sid, "length": round(length, 3), "media_type": mtype})
+            card_only_s += rest
+        details.append({"id": sid, "length": round(length, 3), "media_type": mtype,
+                        "live_s": round(live_s, 3)})
 
     total_s = media_s + card_only_s
     ratio = (media_s / total_s) if total_s > 0 else 0.0
