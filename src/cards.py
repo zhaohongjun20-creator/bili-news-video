@@ -1283,7 +1283,7 @@ def render_cards(pid: str) -> list[dict]:
             base_dir=pdir,
         )
     else:
-        plan = {"assignments": {}}
+        plan = {"assignments": {}, "asset_count": 0}
     assignments = plan.get("assignments") or {}
     from src.stills import Stills
     stills = Stills.load(pid)
@@ -1339,7 +1339,8 @@ def render_cards(pid: str) -> list[dict]:
         if isinstance(ret, tuple) and len(ret) == 2:
             entry["focus"] = ret              # 动态地图焦点比例 → 渲染推向该点
         out.append(entry)
-    save_json({"cards": out, "assets_available": len(assets)},
+    save_json({"cards": out,
+               "assets_available": int(plan.get("asset_count") or 0)},
               pdir / "cards.json")
     replaced = {sid for sid, asset in assignments.items()
                 if asset.get("media_type") in ("image", "video")}
@@ -1362,6 +1363,8 @@ def _update_map_confirm(pid: str, script: dict,
         if seg.get("id") in replaced:
             prev = mc.get(seg["id"])
             if prev and prev.get("status") in ("PENDING", "AUTO", "CONFIRMED"):
+                if prev.get("status") == "CONFIRMED":
+                    prev["prior_status"] = "CONFIRMED"
                 prev["status"] = "UNUSED"
                 prev["unused_reason"] = "本段画面已改用照片或建筑视频"
             continue
@@ -1374,6 +1377,10 @@ def _update_map_confirm(pid: str, script: dict,
         if not place:
             continue                            # 大字卡：无定位
         prev = mc.get(seg["id"])
+        if (prev and prev.get("status") == "UNUSED"
+                and prev.get("prior_status") == "CONFIRMED"):
+            prev["status"] = "CONFIRMED"
+            prev.pop("unused_reason", None)
         if prev and prev.get("status") == "CONFIRMED":
             # 人工确认优先：自动结果与确认不一致时也绝不覆盖
             chosen = str(prev.get("chosen") or prev.get("place") or "")

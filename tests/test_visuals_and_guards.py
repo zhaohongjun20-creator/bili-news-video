@@ -514,3 +514,65 @@ def test_replaced_map_does_not_stay_pending(tmp_path, monkeypatch):
     assert rendered[0]["media_type"] == "photo"
     mc = jsonio.load_json(pdir / "map_confirm.json")
     assert mc["seg01"]["status"] == "UNUSED"
+
+
+def test_manual_photo_is_reused_so_coverage_can_pass(tmp_path):
+    vdir = tmp_path / "visuals"
+    vdir.mkdir()
+    photo = _make_sample_photo(vdir / "a.jpg", (40, 70, 110), "hall")
+    segments = [
+        {"id": "s0", "kind": "hook", "length": 10.0, "narration": "开场。",
+         "visual": {"path": "visuals/a.jpg", "source": "馆方", "disclaimer": "资料画面",
+                    "kind": "local_building"},
+         "card": {"headline": "开场"}},
+        {"id": "s1", "kind": "item", "length": 30.0, "narration": "正文。",
+         "card": {"headline": "正文"}},
+        {"id": "s2", "kind": "item", "length": 20.0, "narration": "后续。",
+         "card": {"headline": "后续"}},
+        {"id": "s3", "kind": "outro", "length": 8.0, "narration": "收尾。", "card": {}},
+    ]
+    plan = visuals.plan_visual_segments(
+        segments, [], base_dir=tmp_path, target_media_ratio=0.65)
+    assert plan["asset_count"] == 1
+    assert plan["assignments"]["s0"]["path"] == str(photo.resolve())
+    assert "s1" in plan["assignments"] and "s2" in plan["assignments"]
+    assert "s3" not in plan["assignments"]
+    assert plan["estimated_media_ratio"] >= 0.65
+    tl = [{"id": s["id"], "length": s["length"]} for s in segments]
+    card_entries = []
+    for s in segments:
+        if s["id"] in plan["assignments"]:
+            card_entries.append({
+                "id": s["id"], "media_type": "photo", "is_file_footage": True,
+                "disclaimer": "资料画面", "source": "馆方"})
+        else:
+            card_entries.append({"id": s["id"], "media_type": "card"})
+    probs, cov = qc.check_visual_coverage(
+        tl, card_entries, assets_available=plan["asset_count"], min_ratio=0.55)
+    assert cov["media_ratio"] >= 0.55
+    assert probs == []
+
+
+def test_confirmed_map_returns_after_the_photo_is_removed(tmp_path, monkeypatch):
+    from src import jsonio, store
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    pid = "ep-map-back"
+    pdir = tmp_path / "projects" / pid
+    pdir.mkdir(parents=True)
+    jsonio.save_json({
+        "seg01": {"place": "霍尔木兹", "status": "CONFIRMED", "chosen": "霍尔木兹",
+                  "chosen_resolved": True, "confirmed_at": "2026-12-17T00:00:00"},
+    }, pdir / "map_confirm.json")
+    script = {"segments": [{
+        "id": "seg01", "kind": "item", "narration": "伊朗称摧毁巴林雷达。",
+        "card": {"type": "map", "headline": "伊朗称摧毁巴林雷达"},
+    }]}
+    cards._update_map_confirm(pid, script, {"seg01"})
+    parked = jsonio.load_json(pdir / "map_confirm.json")
+    assert parked["seg01"]["status"] == "UNUSED"
+    assert parked["seg01"]["prior_status"] == "CONFIRMED"
+    assert parked["seg01"]["chosen"] == "霍尔木兹"
+    cards._update_map_confirm(pid, script, set())
+    restored = jsonio.load_json(pdir / "map_confirm.json")
+    assert restored["seg01"]["status"] == "CONFIRMED"
+    assert restored["seg01"]["chosen"] == "霍尔木兹"

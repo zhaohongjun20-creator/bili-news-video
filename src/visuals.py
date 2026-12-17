@@ -233,28 +233,39 @@ def plan_visual_segments(
 
     策略：
     - 无可用素材时直接返回空分配，100% 兼容旧的纯卡片流程。
-    - 段落本身已手动指定 `seg["visual"]` 的优先保留。
+    - 段落本身已手动指定 `seg["visual"]` 的优先保留，这份素材也进入可轮换的素材池。
     - `outro` 与明确标记 `card.force_card=True` 的段落保持卡片形态。
     - `card.prefer_data_card=True` 的段落先保留数据/地图卡；若整体媒体时长占比仍低于
       `target_media_ratio`，则按时长从长到短补配素材，直到达到目标占比。
     - 其余 `item` / `mainline` / `china` 段默认铺照片/建筑视频，保证观众持续看到现场或当地画面。
     """
     total_w = sum(_segment_weight(s) for s in segments) or 1.0
-    has_manual = any(isinstance(s.get("visual"), dict) and s["visual"].get("path")
-                     for s in segments)
-    if not assets and not has_manual:
+    manual_base = Path(base_dir) if base_dir is not None else None
+    pool = list(assets)
+    seen_paths = {a["path"] for a in pool}
+    for idx, seg in enumerate(segments):
+        manual_vis = seg.get("visual")
+        if not (isinstance(manual_vis, dict) and manual_vis.get("path")):
+            continue
+        raw_path = str(manual_vis["path"])
+        base = manual_base if manual_base is not None else Path(raw_path).parent
+        norm = _normalize_asset(manual_vis, base)
+        if norm and norm["path"] not in seen_paths:
+            pool.append(norm)
+            seen_paths.add(norm["path"])
+    if not pool:
         return {
             "assignments": {},
             "media_segments": 0,
             "total_segments": len(segments),
             "estimated_media_ratio": 0.0,
+            "asset_count": 0,
         }
 
     assignments: dict[str, dict[str, Any]] = {}
     usage: dict[str, int] = {}
     last_path: str | None = None
     deferred_data_segs: list[tuple[int, dict[str, Any]]] = []
-    manual_base = Path(base_dir) if base_dir is not None else None
 
     for idx, seg in enumerate(segments):
         sid = _seg_id(seg, idx)
@@ -280,10 +291,10 @@ def plan_visual_segments(
         if card.get("prefer_data_card"):
             deferred_data_segs.append((idx, seg))
             continue
-        if not assets:
+        if not pool:
             continue
 
-        chosen = _pick_asset(seg, assets, usage, {last_path} if last_path else set())
+        chosen = _pick_asset(seg, pool, usage, {last_path} if last_path else set())
         assignments[sid] = chosen
         last_path = chosen["path"]
 
@@ -296,7 +307,7 @@ def plan_visual_segments(
         return mw / total_w
 
     # 若保留过多数据卡导致占比低于目标，优先把最长的数据卡段也铺上当地建筑/照片
-    if _current_ratio() < target_media_ratio and deferred_data_segs and assets:
+    if _current_ratio() < target_media_ratio and deferred_data_segs and pool:
         for idx, seg in sorted(deferred_data_segs, key=lambda it: _segment_weight(it[1]),
                                reverse=True):
             if _current_ratio() >= target_media_ratio:
@@ -305,7 +316,7 @@ def plan_visual_segments(
             avoid = _adjacent_assigned_paths(segments, assignments, idx)
             if not avoid and last_path:
                 avoid = {last_path}
-            chosen = _pick_asset(seg, assets, usage, avoid)
+            chosen = _pick_asset(seg, pool, usage, avoid)
             assignments[sid] = chosen
             last_path = chosen["path"]
 
@@ -314,6 +325,7 @@ def plan_visual_segments(
         "media_segments": len(assignments),
         "total_segments": len(segments),
         "estimated_media_ratio": round(_current_ratio(), 4),
+        "asset_count": len(pool),
     }
 
 
