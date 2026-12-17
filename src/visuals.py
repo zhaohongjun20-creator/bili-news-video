@@ -267,22 +267,26 @@ def plan_visual_segments(
     last_path: str | None = None
     deferred_data_segs: list[tuple[int, dict[str, Any]]] = []
 
+    # 先锁入手动素材，后面的自动段才能避开「下一段已经指定」的那张。
+    for idx, seg in enumerate(segments):
+        manual_vis = seg.get("visual")
+        if not (isinstance(manual_vis, dict) and manual_vis.get("path")):
+            continue
+        raw_path = str(manual_vis["path"])
+        base = manual_base if manual_base is not None else Path(raw_path).parent
+        norm = _normalize_asset(manual_vis, base)
+        if not norm:
+            continue
+        sid = _seg_id(seg, idx)
+        assignments[sid] = norm
+        usage[norm["path"]] = usage.get(norm["path"], 0) + 1
+
     for idx, seg in enumerate(segments):
         sid = _seg_id(seg, idx)
+        if sid in assignments:
+            continue
         kind = seg.get("kind") or "item"
         card = seg.get("card") or {}
-
-        # 显式手动指定素材。相对路径相对项目目录，不相对路径自己的父目录。
-        manual_vis = seg.get("visual")
-        if isinstance(manual_vis, dict) and manual_vis.get("path"):
-            raw_path = str(manual_vis["path"])
-            base = manual_base if manual_base is not None else Path(raw_path).parent
-            norm = _normalize_asset(manual_vis, base)
-            if norm:
-                assignments[sid] = norm
-                usage[norm["path"]] = usage.get(norm["path"], 0) + 1
-                last_path = norm["path"]
-                continue
 
         if kind == "outro" or card.get("force_card"):
             continue
@@ -294,7 +298,10 @@ def plan_visual_segments(
         if not pool:
             continue
 
-        chosen = _pick_asset(seg, pool, usage, {last_path} if last_path else set())
+        # 只避开时间轴上前后最近的已分配段。再把更早的 last_path 加进去时，
+        # 两张素材会都被排除，回退逻辑又选回紧邻的那张。
+        avoid = _adjacent_assigned_paths(segments, assignments, idx)
+        chosen = _pick_asset(seg, pool, usage, avoid)
         assignments[sid] = chosen
         last_path = chosen["path"]
 

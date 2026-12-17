@@ -576,3 +576,29 @@ def test_confirmed_map_returns_after_the_photo_is_removed(tmp_path, monkeypatch)
     restored = jsonio.load_json(pdir / "map_confirm.json")
     assert restored["seg01"]["status"] == "CONFIRMED"
     assert restored["seg01"]["chosen"] == "霍尔木兹"
+
+
+def test_auto_segment_does_not_copy_the_next_manual_lock(tmp_path):
+    a = _make_sample_photo(tmp_path / "a.jpg", (40, 80, 120), "a")
+    b = _make_sample_photo(tmp_path / "b.jpg", (120, 80, 40), "b")
+    assets = [
+        {"path": str(a), "media_type": "image", "kind": "local_building", "tags": ["甲"]},
+        {"path": str(b), "media_type": "image", "kind": "local_building", "tags": []},
+    ]
+    segments = [
+        {"id": "s0", "kind": "item", "length": 20.0, "narration": "甲段现场。",
+         "card": {"headline": "甲"}},
+        {"id": "s1", "kind": "item", "length": 20.0, "narration": "乙段。",
+         "visual": {"path": a.name, "media_type": "image", "kind": "local_building",
+                    "source": "馆方", "disclaimer": "资料画面"},
+         "card": {"headline": "乙"}},
+        {"id": "s2", "kind": "item", "length": 20.0, "narration": "丙段。",
+         "card": {"headline": "丙"}},
+        {"id": "s3", "kind": "outro", "length": 8.0, "narration": "收尾。", "card": {}},
+    ]
+    plan = visuals.plan_visual_segments(
+        segments, assets, base_dir=tmp_path, target_media_ratio=0.65)
+    locked = str(a.resolve())
+    assert plan["assignments"]["s1"]["path"] == locked
+    assert plan["assignments"]["s0"]["path"] != locked
+    assert plan["assignments"]["s2"]["path"] != locked
