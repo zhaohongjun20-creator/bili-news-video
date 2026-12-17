@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """ffmpeg/ffprobe 工具：优先 PATH，退回 imageio-ffmpeg；时长探测双路兜底。"""
+import os
 import re
 import shutil
 import subprocess
@@ -179,3 +180,69 @@ def mean_volume_db(path) -> float:
     r = run([ffmpeg_exe(), "-i", str(path), "-af", "volumedetect", "-f", "null", "-"])
     m = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", r.stderr or "")
     return float(m.group(1)) if m else -99.0
+
+
+_FATAL_CONTAINER_ERRORS = (
+    "moov atom not found",
+    "invalid data found when processing input",
+    "error reading header",
+    "could not find codec parameters",
+)
+
+
+def verify_mp4_playable(path) -> dict:
+    """校验 MP4 文件封装完整性与可解码性（拦截 moov atom not found 等坏文件）。
+
+    不仅检查文件存在，还实际用 ffmpeg 解码至少 1 帧并核对宽高/时长/帧率。
+    """
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return {"ok": False, "has_moov_error": False,
+                "error": f"文件不存在: {p}", "spec": {}}
+    if p.stat().st_size <= 0:
+        return {"ok": False, "has_moov_error": False,
+                "error": f"文件为空（0 字节）: {p}", "spec": {}}
+
+    dec = run([ffmpeg_exe(), "-v", "error", "-i", str(p),
+               "-frames:v", "1", "-f", "null", "-"], timeout=120)
+    stderr_l = (dec.stderr or "").lower()
+    has_moov = "moov atom not found" in stderr_l
+    if dec.returncode != 0 or any(tok in stderr_l for tok in _FATAL_CONTAINER_ERRORS):
+        return {
+            "ok": False,
+            "has_moov_error": has_moov,
+            "error": (dec.stderr or f"ffmpeg 解码失败 rc={dec.returncode}").strip()[-300:],
+            "spec": {},
+        }
+
+    try:
+        spec = probe_video(p)
+    except Exception as exc:
+        msg = str(exc)
+        return {
+            "ok": False,
+            "has_moov_error": "moov atom not found" in msg.lower(),
+            "error": msg[-300:],
+            "spec": {},
+        }
+
+    if spec.get("duration", 0) <= 0:
+        return {"ok": False, "has_moov_error": False,
+                "error": f"视频时长无效: {spec}", "spec": spec}
+    return {"ok": True, "has_moov_error": False, "error": "", "spec": spec}
+
+
+def atomic_finalize_mp4(tmp_path: Path, dst_path: Path) -> dict:
+    """先校验临时 MP4 完整可播，通过后再原子替换目标文件；失败清理临时文件并报错。
+
+    彻底杜绝渲染中途失败或异常中断留下缺 moov atom 的坏文件。
+    """
+    tmp = Path(tmp_path)
+    dst = Path(dst_path)
+    check = verify_mp4_playable(tmp)
+    if not check["ok"]:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"MP4 封装完整性校验失败，拒绝落盘 {dst.name}: {check['error']}")
+    os.replace(str(tmp), str(dst))
+    return check["spec"]

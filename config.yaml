@@ -55,6 +55,12 @@ qc:
   min_mean_volume_db: -45.0
   max_volume_db: -0.5
   duration_tolerance_s: 8.0            # 卡片配音对齐允许误差
+  min_visual_media_ratio: 0.55         # 提供照片/建筑素材时，成片实拍画面时长占比下限
+
+visuals:
+  target_media_ratio: 0.65             # 自动素材编排目标占比（默认 ≥65%，避免全程地图/数据卡）
+  allow_hook_media: true               # 片头允许使用主事件照片/建筑底图
+  mute_stock_video: true               # 库存建筑视频强制去原声
 
 publish:
   tid: 228                             # B站分区：知识·时事（风景号别用这个，会限流）

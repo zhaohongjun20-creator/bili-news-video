@@ -1,0 +1,331 @@
+# -*- coding: utf-8 -*-
+"""事件照片 / 当地建筑实拍素材发现、编排与占比统计。
+
+目标：
+1. 优先使用与事件直接相关的照片/视频；无可用现场许可画面时，退而求其次
+   使用当地建筑照片与库存视频，避免整片停留在干涩的地图卡/数据卡上。
+2. 当项目提供了素材时，自动将素材铺到足够多的主体段落（默认目标 ≥65% 时长），
+   并轮换不同素材，防止相邻段落重复同一画面，也避免“178.8s 里只露 39s 照片”。
+3. 强制保留来源出处（source/license）与非现场资料画面免责角标（disclaimer），
+   库存视频默认静音（mute=True）。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
+
+DEFAULT_FILE_FOOTAGE_DISCLAIMER = "资料画面 · 当地建筑实景"
+DEFAULT_TARGET_MEDIA_RATIO = 0.65
+DEFAULT_MIN_QC_MEDIA_RATIO = 0.55
+
+
+def detect_media_type(path: str | Path) -> str | None:
+    ext = Path(path).suffix.lower()
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    return None
+
+
+def _normalize_asset(raw: dict[str, Any], base_dir: Path) -> dict[str, Any] | None:
+    raw_path = raw.get("path") or raw.get("file") or ""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = (base_dir / p).resolve()
+    if not p.exists() or not p.is_file() or p.stat().st_size <= 0:
+        return None
+
+    mtype = raw.get("media_type") or detect_media_type(p)
+    if mtype not in ("image", "video"):
+        return None
+
+    kind = raw.get("kind") or ("stock_video" if mtype == "video" else "local_building")
+    is_file_footage = raw.get("is_file_footage")
+    if is_file_footage is None:
+        is_file_footage = kind in ("local_building", "stock_video")
+
+    disclaimer = (raw.get("disclaimer") or "").strip()
+    if is_file_footage and not disclaimer:
+        disclaimer = DEFAULT_FILE_FOOTAGE_DISCLAIMER
+
+    source = (raw.get("source") or "").strip()
+    license_str = (raw.get("license") or "").strip()
+    tags = [str(t).strip() for t in (raw.get("tags") or []) if str(t).strip()]
+
+    return {
+        "id": raw.get("id") or p.stem,
+        "path": str(p),
+        "media_type": mtype,
+        "kind": kind,
+        "source": source,
+        "license": license_str,
+        "disclaimer": disclaimer,
+        "is_file_footage": bool(is_file_footage),
+        "tags": tags,
+        "mute": bool(raw.get("mute", True)) if mtype == "video" else False,
+    }
+
+
+def format_attribution(asset: dict[str, Any]) -> str:
+    """将 source + license 格式化为画面角标文字。"""
+    src = (asset.get("source") or "").strip()
+    lic = (asset.get("license") or "").strip()
+    if src and lic:
+        return f"来源：{src}（{lic}）"
+    if src:
+        return f"来源：{src}"
+    if lic:
+        return f"许可：{lic}"
+    return ""
+
+
+def load_visual_assets(project_dir: str | Path,
+                       extra_dirs: list[str | Path] | None = None) -> list[dict[str, Any]]:
+    """加载项目可用视觉素材：先读 manifest.json / visuals.json，再自动扫描 visuals/ 目录。"""
+    pdir = Path(project_dir)
+    assets: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    # 1) 结构化清单优先（可携带精确 source / license / disclaimer / tags）
+    manifest_candidates = [
+        pdir / "visuals" / "manifest.json",
+        pdir / "visuals.json",
+    ]
+    for d in (extra_dirs or []):
+        manifest_candidates.append(Path(d) / "manifest.json")
+
+    for mf in manifest_candidates:
+        if not mf.exists():
+            continue
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        items = data.get("assets", data) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            norm = _normalize_asset(item, mf.parent)
+            if norm and norm["path"] not in seen_paths:
+                seen_paths.add(norm["path"])
+                assets.append(norm)
+
+    # 2) 自动扫描目录中其余图片/视频文件
+    scan_dirs = [pdir / "visuals"] + [Path(d) for d in (extra_dirs or [])]
+    for sdir in scan_dirs:
+        if not sdir.exists() or not sdir.is_dir():
+            continue
+        for p in sorted(sdir.iterdir(), key=lambda x: x.name.lower()):
+            if not p.is_file():
+                continue
+            mtype = detect_media_type(p)
+            if not mtype:
+                continue
+            resolved = str(p.resolve())
+            if resolved in seen_paths:
+                continue
+            norm = _normalize_asset(
+                {
+                    "path": resolved,
+                    "media_type": mtype,
+                    "kind": "stock_video" if mtype == "video" else "local_building",
+                    "source": p.stem,
+                },
+                sdir,
+            )
+            if norm:
+                seen_paths.add(norm["path"])
+                assets.append(norm)
+
+    return assets
+
+
+def _segment_weight(seg: dict[str, Any]) -> float:
+    """估算段落权重（优先真实 length/duration，否则按口播字数估算）。"""
+    for k in ("length", "duration", "est_s"):
+        v = seg.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v)
+    nar = seg.get("narration") or ""
+    return max(2.0, len(nar) / 4.5)
+
+
+def _match_score(seg: dict[str, Any], asset: dict[str, Any]) -> int:
+    """计算素材与段落的语义贴合分：事件实拍 > 当地建筑；标签命中加分。"""
+    score = 0
+    if asset.get("kind") in ("event_photo", "event_video"):
+        score += 4
+    elif asset.get("kind") == "stock_video":
+        score += 2
+    else:
+        score += 1
+
+    card = seg.get("card") or {}
+    haystack = " ".join([
+        str(card.get("headline") or ""),
+        str(card.get("sub") or ""),
+        " ".join(str(x) for x in (card.get("lines") or [])),
+        str(seg.get("narration") or ""),
+    ]).lower()
+
+    for tag in asset.get("tags") or []:
+        if tag.lower() in haystack:
+            score += 5
+    return score
+
+
+def _pick_asset(seg: dict[str, Any], assets: list[dict[str, Any]],
+                usage: dict[str, int], last_path: str | None) -> dict[str, Any]:
+    """在兼顾语义贴合与画面轮换的前提下，为段落挑选最佳素材。"""
+    candidates = assets
+    if len(assets) > 1 and last_path:
+        non_repeat = [a for a in assets if a["path"] != last_path]
+        if non_repeat:
+            candidates = non_repeat
+
+    def _rank(a: dict[str, Any]) -> tuple[int, int, int]:
+        # 使用次数越少越优先（避免反复用同一张）；同使用次数时匹配分高者优先
+        return (usage.get(a["path"], 0), -_match_score(seg, a), 0 if a["media_type"] == "video" else 1)
+
+    chosen = min(candidates, key=_rank)
+    usage[chosen["path"]] = usage.get(chosen["path"], 0) + 1
+    return chosen
+
+
+def plan_visual_segments(
+    segments: list[dict[str, Any]],
+    assets: list[dict[str, Any]],
+    target_media_ratio: float = DEFAULT_TARGET_MEDIA_RATIO,
+    allow_hook_media: bool = True,
+) -> dict[str, Any]:
+    """为整条片子的段落规划实拍照片/建筑视频分配方案。
+
+    策略：
+    - 无可用素材时直接返回空分配，100% 兼容旧的纯卡片流程。
+    - 段落本身已手动指定 `seg["visual"]` 的优先保留。
+    - `outro` 与明确标记 `card.force_card=True` 的段落保持卡片形态。
+    - `card.prefer_data_card=True` 的段落先保留数据/地图卡；若整体媒体时长占比仍低于
+      `target_media_ratio`，则按时长从长到短补配素材，直到达到目标占比。
+    - 其余 `item` / `mainline` / `china` 段默认铺照片/建筑视频，保证观众持续看到现场或当地画面。
+    """
+    total_w = sum(_segment_weight(s) for s in segments) or 1.0
+    if not assets:
+        return {
+            "assignments": {},
+            "media_segments": 0,
+            "total_segments": len(segments),
+            "estimated_media_ratio": 0.0,
+        }
+
+    assignments: dict[str, dict[str, Any]] = {}
+    usage: dict[str, int] = {}
+    last_path: str | None = None
+    deferred_data_segs: list[dict[str, Any]] = []
+
+    for idx, seg in enumerate(segments):
+        sid = seg.get("id") or f"seg{idx:02d}"
+        kind = seg.get("kind") or "item"
+        card = seg.get("card") or {}
+
+        # 显式手动指定素材
+        manual_vis = seg.get("visual")
+        if isinstance(manual_vis, dict) and manual_vis.get("path"):
+            norm = _normalize_asset(manual_vis, Path(manual_vis["path"]).parent)
+            if norm:
+                assignments[sid] = norm
+                usage[norm["path"]] = usage.get(norm["path"], 0) + 1
+                last_path = norm["path"]
+                continue
+
+        if kind == "outro" or card.get("force_card"):
+            continue
+        if kind == "hook" and not allow_hook_media:
+            continue
+        if card.get("prefer_data_card"):
+            deferred_data_segs.append(seg)
+            continue
+
+        chosen = _pick_asset(seg, assets, usage, last_path)
+        assignments[sid] = chosen
+        last_path = chosen["path"]
+
+    def _current_ratio() -> float:
+        mw = sum(
+            _segment_weight(s)
+            for idx, s in enumerate(segments)
+            if (s.get("id") or f"seg{idx:02d}") in assignments
+        )
+        return mw / total_w
+
+    # 若保留过多数据卡导致占比低于目标，优先把最长的数据卡段也铺上当地建筑/照片
+    if _current_ratio() < target_media_ratio and deferred_data_segs:
+        for seg in sorted(deferred_data_segs, key=_segment_weight, reverse=True):
+            if _current_ratio() >= target_media_ratio:
+                break
+            sid = seg.get("id")
+            if not sid:
+                sid = f"seg{segments.index(seg):02d}"
+            chosen = _pick_asset(seg, assets, usage, last_path)
+            assignments[sid] = chosen
+            last_path = chosen["path"]
+
+    return {
+        "assignments": assignments,
+        "media_segments": len(assignments),
+        "total_segments": len(segments),
+        "estimated_media_ratio": round(_current_ratio(), 4),
+    }
+
+
+def measure_media_coverage(
+    tl_segments: list[dict[str, Any]],
+    card_entries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """按实际时间轴时长统计成片中照片/实拍视频画面的真实秒数与占比。"""
+    card_map = {c["id"]: c for c in card_entries}
+    media_s = 0.0
+    photo_s = 0.0
+    video_s = 0.0
+    card_only_s = 0.0
+    media_segments = 0
+    details: list[dict[str, Any]] = []
+
+    for seg in tl_segments:
+        sid = seg["id"]
+        length = float(seg.get("length") or 0.0)
+        entry = card_map.get(sid) or {}
+        mtype = entry.get("media_type") or "card"
+        if mtype == "photo":
+            media_s += length
+            photo_s += length
+            media_segments += 1
+        elif mtype == "video":
+            media_s += length
+            video_s += length
+            media_segments += 1
+        else:
+            card_only_s += length
+        details.append({"id": sid, "length": round(length, 3), "media_type": mtype})
+
+    total_s = media_s + card_only_s
+    ratio = (media_s / total_s) if total_s > 0 else 0.0
+    return {
+        "media_s": round(media_s, 3),
+        "photo_s": round(photo_s, 3),
+        "video_s": round(video_s, 3),
+        "card_only_s": round(card_only_s, 3),
+        "total_s": round(total_s, 3),
+        "media_ratio": round(ratio, 4),
+        "media_segments": media_segments,
+        "total_segments": len(tl_segments),
+        "details": details,
+    }
